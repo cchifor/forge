@@ -14,9 +14,22 @@
  * Retry budget: three attempts at 2s / 5s / 10s, then stop — keeps a
  * misconfigured stream from flooding the server. The `connection` ref stays at
  * `'error'` after the budget is exhausted so the UI can prompt a manual retry.
+ *
+ * forge's own transport (`openEventStream`, ADR-016) runs the stream instead
+ * when an option below asks for what fetch-event-source does not do: `reconnect`
+ * (unbounded full-jitter reconnects), `visibleOnly`, `idleTimeoutMs`,
+ * `maxLineLength`, `maxEventLength`, or `headers` given as a function. Without
+ * them nothing changes: the stream runs on fetch-event-source as before.
  */
 import { fetchEventSource, type EventSourceMessage } from '@microsoft/fetch-event-source'
 import { onBeforeUnmount, ref, type Ref } from 'vue'
+
+import {
+  openEventStream,
+  type EventStreamHeaders,
+  type EventStreamState,
+  type ReconnectPolicy,
+} from './openEventStream'
 
 export type StreamConnection = 'connecting' | 'open' | 'closed' | 'error'
 
@@ -25,12 +38,25 @@ export interface UseEventStreamOptions {
   onMessage: (msg: EventSourceMessage) => void
   /** Initial Last-Event-ID. Updated automatically as messages arrive. */
   initialLastEventId?: string
-  /** Extra request headers (e.g. auth / tenant identity) merged on connect. */
-  headers?: Record<string, string>
+  /**
+   * Extra request headers (e.g. auth / tenant identity) merged on connect. A
+   * function is called on every connect, on forge's transport.
+   */
+  headers?: EventStreamHeaders
   /** Override the default 2s/5s/10s schedule. */
   retrySchedule?: readonly number[]
   /** Auto-disconnect on `onBeforeUnmount`. Defaults to `true`. */
   autoDisconnectOnUnmount?: boolean
+  /** forge's transport: reconnect without a budget, with full-jitter backoff. */
+  reconnect?: ReconnectPolicy
+  /** forge's transport: close while the tab is hidden (after 30 s, or `hiddenDelayMs`). */
+  visibleOnly?: boolean | { hiddenDelayMs: number }
+  /** forge's transport: reconnect a stream that sends nothing for this long. */
+  idleTimeoutMs?: number
+  /** forge's transport: the longest line accepted. */
+  maxLineLength?: number
+  /** forge's transport: the longest event accepted. */
+  maxEventLength?: number
 }
 
 export interface UseEventStreamResult {
@@ -41,7 +67,67 @@ export interface UseEventStreamResult {
 
 const DEFAULT_RETRY_MS: readonly number[] = [2000, 5000, 10000]
 
+/** Whether `opts` asks for forge's transport rather than fetch-event-source. */
+function usesForgeTransport(opts: UseEventStreamOptions): boolean {
+  return (
+    typeof opts.headers === 'function' ||
+    opts.reconnect !== undefined ||
+    opts.visibleOnly !== undefined ||
+    opts.idleTimeoutMs !== undefined ||
+    opts.maxLineLength !== undefined ||
+    opts.maxEventLength !== undefined
+  )
+}
+
+const CONNECTION: Record<EventStreamState, StreamConnection> = {
+  connecting: 'connecting',
+  open: 'open',
+  waiting: 'error',
+  paused: 'closed',
+  closed: 'closed',
+  error: 'error',
+}
+
+function useForgeTransport(opts: UseEventStreamOptions): UseEventStreamResult {
+  const connection = ref<StreamConnection>('connecting')
+  const lastEventId = ref<string>(opts.initialLastEventId ?? '')
+  const stream = openEventStream({
+    url: opts.url,
+    headers: opts.headers,
+    initialLastEventId: opts.initialLastEventId,
+    reconnect: opts.reconnect ?? { schedule: opts.retrySchedule ?? DEFAULT_RETRY_MS },
+    visibleOnly: opts.visibleOnly,
+    idleTimeoutMs: opts.idleTimeoutMs,
+    maxLineLength: opts.maxLineLength,
+    maxEventLength: opts.maxEventLength,
+    onStateChange: (state) => {
+      connection.value = CONNECTION[state]
+    },
+    onError: (err) => console.warn('event-stream error', err),
+    onMessage: (msg) => {
+      if (msg.id) {
+        lastEventId.value = msg.id
+      }
+      opts.onMessage(msg)
+    },
+  })
+
+  const disconnect = () => {
+    stream.close()
+    connection.value = 'closed'
+  }
+
+  if (opts.autoDisconnectOnUnmount !== false) {
+    onBeforeUnmount(disconnect)
+  }
+
+  return { connection, lastEventId, disconnect }
+}
+
 export function useEventStream(opts: UseEventStreamOptions): UseEventStreamResult {
+  if (usesForgeTransport(opts)) {
+    return useForgeTransport(opts)
+  }
   const connection = ref<StreamConnection>('connecting')
   const lastEventId = ref<string>(opts.initialLastEventId ?? '')
   const retrySchedule = opts.retrySchedule ?? DEFAULT_RETRY_MS
@@ -56,7 +142,7 @@ export function useEventStream(opts: UseEventStreamOptions): UseEventStreamResul
   // mid-stream resume is the library's job — `lastEventId` here is kept current
   // mainly so the caller can read/persist it.
   const buildHeaders = (): Record<string, string> | undefined => {
-    const headers: Record<string, string> = { ...(opts.headers ?? {}) }
+    const headers: Record<string, string> = { ...((opts.headers as Record<string, string>) ?? {}) }
     if (lastEventId.value) {
       headers['Last-Event-ID'] = lastEventId.value
     }
