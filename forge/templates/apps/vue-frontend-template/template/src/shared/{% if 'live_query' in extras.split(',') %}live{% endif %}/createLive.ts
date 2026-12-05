@@ -28,11 +28,11 @@ import {
 } from '@tanstack/vue-query'
 import { effectScope, getCurrentScope, onScopeDispose, watch, type Ref } from 'vue'
 
+import type { EventStreamMessage } from '@/shared/composables/eventStreamParser'
 import {
   openEventStream,
   type EventStreamError,
   type EventStreamFailure,
-  type EventStreamMessage,
   type EventStreamState,
   type ReconnectPolicy,
 } from '@/shared/composables/openEventStream'

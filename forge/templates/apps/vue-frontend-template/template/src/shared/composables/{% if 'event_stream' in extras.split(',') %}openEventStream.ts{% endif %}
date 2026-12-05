@@ -29,8 +29,6 @@ import {
   type EventStreamMessage,
 } from './eventStreamParser'
 
-export type { EventStreamMessage } from './eventStreamParser'
-
 /**
  * `connecting` a request is under way; `open` the stream is delivering;
  * `waiting` a reconnect is scheduled; `paused` the tab is hidden (`visibleOnly`);
