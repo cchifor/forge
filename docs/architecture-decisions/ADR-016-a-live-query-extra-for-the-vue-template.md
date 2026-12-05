@@ -1,0 +1,159 @@
+# ADR-016: A live-query extra for the Vue template
+
+- Status: Proposed
+- Author: forge team
+- Date: 2026-12-04
+- Scope: the `event_stream` extra's transport
+  (`src/shared/composables/useEventStream.ts`), a new `live_query` extra
+  (`src/shared/live/`), `EXTRAS` and its validation in
+  `forge/frontend_app.py`, the conditional dependencies in
+  `package.json.jinja`, `docs/guides/frontend-layouts.md`, and the
+  generated-quality lane for Vue
+- Related: [[ADR-007]] (separate frontend templates), [[ADR-011]] (the UI
+  kit option), [[ADR-015]] (application templates and extras)
+
+## Context
+
+A generated Vue application reads server state through TanStack Query, and
+learns about server-side changes by polling: each screen chooses its own
+`refetchInterval`. The template has two pieces of a push path, and neither is
+enough on its own.
+
+- **`event_stream`.** This extra emits `useEventStream`. Its transport is
+  `@microsoft/fetch-event-source` with three retries (2, 5 and 10 s), after
+  which the stream stays down. It keeps streams open in hidden tabs, and its
+  headers are fixed at connect.
+- **The `notifications` component.** It maps an event's `entity_type` to
+  query keys (`registerInvalidation`), but only inside a bell, a centre and
+  toasts on the shadcn kit.
+
+`kartrainc/kartra-ai` asked for a push path for the screens it already has,
+with no visible change ([its decision 0072](https://github.com/kartrainc/kartra-ai/blob/develop/docs/decisions/0072-build-the-live-update-client-in-forge-and-the-hint-stream-in-a-kartra-unit.md)).
+It needs a transport that survives an application's whole session, and a
+bridge from server hints to TanStack Query. Its server half (tenancy, its
+bus, its authorization) stays in the project, so the client must speak a
+documented protocol rather than one server's private format.
+
+The backend `streaming.sse` option is out of scope. Options are project-wide,
+so it would add the endpoint to every Python backend. Its bus is one Postgres
+channel, and its own docstring rules out a shared multi-tenant bus.
+
+## Decision
+
+1. **`event_stream` gets a transport fit for an application-wide stream,
+   behind options whose defaults keep today's behaviour.**
+   - It uses `fetch` with an abort signal and parses the body incrementally
+     with its own event-stream parser, which bounds line and frame sizes. No
+     dependency is added.
+   - It checks the status and `Content-Type` before a stream counts as open.
+   - An idle watchdog closes the stream after twice the server's heartbeat.
+   - Reconnects can be unbounded, with full-jitter backoff and a cap,
+     honouring `retry:`, `Retry-After` and `online`.
+   - A visible-tab-only mode closes the stream after a hidden delay and
+     reopens it on return.
+   - Headers can come from a function, called on each connect.
+   - The transport never calls the API client's session refresh and never
+     signs anyone out: a 401 or 403 backs off. The application's own requests
+     stay the only path that refreshes or ends a session.
+2. **A new `live_query` extra**, which requires `event_stream`, emits
+   `src/shared/live/`:
+   - **The protocol**, version 1: SSE events whose `data` is a JSON object,
+     validated with zod:
+
+     | Event | Data | Meaning |
+     | --- | --- | --- |
+     | `hello` | `{v, topics, heartbeat_s, rotate_in_s}` | the subscription is live; the topics this client receives |
+     | `hint` | `{topic, ids?}` | re-read what depends on `topic` |
+     | `status` | `{topics}` | the live set changed (`[]`: none) |
+     | `gap` | `{spread_ms}` | hints may have been missed |
+     | `bye` | `{reason, retry_ms}` | the server closes; reconnect after `retry_ms` |
+
+     Unknown events and topics are ignored. An unknown `v` closes the stream.
+   - **`createLive({ url, scope, headers, enabled })`.** `scope` returns the
+     query-key prefix of the current tenant (or `[]`), `headers` the request
+     headers, and `enabled` whether a stream should run.
+   - **`liveQuery(options, { topics, ids? })`.** It merges `{ live }` into the
+     query's existing `meta`, keeping every other key, and changes nothing
+     else. It declares no `Register` augmentation: the template's
+     `query-client.ts` already declares `queryMeta`, and a second
+     declaration would not type-check. The bridge reads `live` from the
+     query's observers' options, never from the cache entry's: an imperative
+     `fetchQuery` replaces the entry's options, including `meta`. `useLiveRefresh({ topics,
+     refresh })` serves stores that are not a single query, and
+     `useLiveStatus()` serves tests and telemetry.
+   - **The bridge's matching.**
+     - A query matches a hint when its key starts with `scope`, it lists the
+       topic, the hint's ids intersect its declared ids (or either side has
+       none), and it is polling.
+     - A query is polling when at least one of its observers'
+       `refetchInterval` resolves to a number and the tab is visible, unless
+       that observer sets `refetchIntervalInBackground`. Every observer is
+       considered, not only the options last written to the cache entry. In
+       a hidden tab a hint only marks the query stale.
+     - A consumer's hint-driven reads are at least 5 s apart (configurable).
+       Hints within that spacing collapse into one read.
+     - A consumer re-reads on `hello` and `gap` only when it opts in with
+       `reconcile: true`. A poller whose gate is closed is never taken for
+       a consumer that does not poll.
+     - Each consumer has a 250 ms trailing debounce (2 s maximum). A consumer
+       already reading is marked dirty and re-reads after that read, never
+       cancelled. Inactive queries are only marked stale.
+     - A generation counter drops frames from an earlier scope.
+   - **`installFakeLive()`**, for tests: `hint()`, `gap()`, `hello()` and
+     `status()`.
+3. **Extras add files only.** Neither extra edits `main.ts`, `App.vue` or any
+   other emitted file. The application composes them. An `app-shell` render
+   without them is byte-identical to today's, and `live_query` is opt-in in
+   `crud-app` too, which otherwise renders every extra.
+4. **No dependency changes.** `package.json.jinja` is not touched. The
+   transport carries its own parser, and the existing
+   `@microsoft/fetch-event-source` line stays as it is. A new dependency would
+   give every project that edited its `package.json` a merge sidecar and
+   lockfile changes on update.
+
+## Alternatives considered
+
+- **Add `eventsource-parser`.** It was rejected because of the dependency
+  change described in decision 4. An event-stream parser with bounds is small
+  and fully testable in the template.
+- **Keep `@microsoft/fetch-event-source` and wrap it.** It accepts a custom
+  `fetch`, an `onopen` check and a backoff from `onerror`. It was rejected
+  because its parser buffers without bounds, and abort and watchdog handling
+  would sit around a library rather than in the transport.
+- **Generalise the `notifications` component's `registerInvalidation`.** It
+  maps entities to keys globally, with no tenant scope, no protocol and no
+  rule for queries that are not polling. It also ships inside new UI.
+- **Push full payloads and write them into the cache.** That is a second
+  authorization path and a second schema per screen. Hints plus re-reads
+  through the API keep one of each.
+- **A generated hub service** (a Python application template that speaks
+  the protocol). It is not now: the one consumer binds tenancy, its bus and
+  authorization in its own service. It is reconsidered when a second project
+  needs it, and the protocol is the contract that makes the change possible.
+
+## Consequences
+
+- An application can follow server changes with one line per query factory,
+  keeping its polling. Reducing polling becomes a per-query choice made later,
+  with the protocol's `status` frame to drive it.
+- The protocol is versioned. A server is expected to send `hello` only after
+  its subscription is live, and a keepalive comment within `heartbeat_s`.
+- The `event_stream` transport changes inside `crud-app` renders, which emit
+  every extra. Its defaults keep today's behaviour, and the change is listed
+  in the changelog.
+- The generated-quality lane renders the Vue template with the extras on and
+  off.
+- A release that carries this work is gated on a regeneration of
+  kartra-ai's recipe, attached to the release:
+  - with `extras: []`, no difference beyond the generator metadata (the three
+    generator keys of `.forge/quality.json`, `_src_path` in the answers files,
+    and their records in `forge.toml`);
+  - with both extras, only their files and the recorded extras.
+
+## References
+
+- [kartra-ai decision 0071](https://github.com/kartrainc/kartra-ai/blob/develop/docs/decisions/0071-deliver-live-updates-to-the-console-as-invalidation-hints-over-sse.md)
+  and [its architecture note](https://github.com/kartrainc/kartra-ai/blob/develop/docs/architecture/live-updates.md)
+- `forge/frontend_app.py` (`EXTRAS`, `resolved_extras`)
+- `forge/templates/apps/vue-frontend-template/template/package.json.jinja`
+- `tests/test_frontend_app_shell.py`
