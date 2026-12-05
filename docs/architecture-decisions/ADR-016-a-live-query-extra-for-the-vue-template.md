@@ -6,8 +6,7 @@
 - Scope: the `event_stream` extra's transport
   (`src/shared/composables/useEventStream.ts`), a new `live_query` extra
   (`src/shared/live/`), `EXTRAS` and its validation in
-  `forge/frontend_app.py`, the conditional dependencies in
-  `package.json.jinja`, `docs/guides/frontend-layouts.md`, and the
+  `forge/frontend_app.py`, `docs/guides/frontend-layouts.md`, and the
   generated-quality lane for Vue
 - Related: [[ADR-007]] (separate frontend templates), [[ADR-011]] (the UI
   kit option), [[ADR-015]] (application templates and extras)
@@ -143,8 +142,8 @@ channel, and its own docstring rules out a shared multi-tenant bus.
   in the changelog.
 - The generated-quality lane renders the Vue template with the extras on and
   off.
-- A release that carries this work is gated on a regeneration of
-  kartra-ai's recipe, attached to the release:
+- The pull request that carries this work is gated on a regeneration of
+  kartra-ai's recipe, attached to the pull request:
   - with `extras: []`, no difference beyond the generator metadata (the three
     generator keys of `.forge/quality.json`, `_src_path` in the answers files,
     and their records in `forge.toml`);

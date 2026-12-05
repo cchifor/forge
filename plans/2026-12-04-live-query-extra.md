@@ -8,7 +8,7 @@ Requested scope: the client half of `kartrainc/kartra-ai`'s live updates (its de
 must keep every screen and every request as it is. So every item here is opt-in, and three rules hold:
 
 1. An `app-shell` render without the extras is byte-identical to today's. A regeneration of kartra-ai's recipe
-   (`extras: []`) proves it before release.
+   (`extras: []`) proves it before this pull request merges.
 2. The extras only add files: no emitted file is edited when they are on.
 3. The generated API client (`src/shared/api/client.ts`), `query-client.ts` and `package.json.jinja` are not touched:
    no dependency is added, and no `Register` augmentation is declared.
@@ -47,9 +47,10 @@ must keep every screen and every request as it is. So every item here is opt-in,
   - a Playwright test against a fixture SSE endpoint served by the test harness.
 - **Coverage** above 80 % on the rendered application, as the lane requires.
 
-## Release gate
+## Gate
 
-Before release, kartra-ai's recipe is regenerated twice with this build, and the output is attached to the release:
+Before this pull request merges, kartra-ai's recipe is regenerated twice with its build, and the output is attached
+to the pull request:
 
 - with `extras: []`, the only differences allowed are the three generator keys of `.forge/quality.json`, `_src_path`
   in the 18 `.copier-answers.yml` files and their records in `forge.toml`, and the first pass writes no sidecar;
@@ -57,6 +58,7 @@ Before release, kartra-ai's recipe is regenerated twice with this build, and the
 
 ## Release
 
-A minor version. The changelog names the two extras and the `crud-app` change to `useEventStream.ts`, whose defaults
+One pull request. kartra-ai pins its head commit while both pull requests are open, then its merge commit on `main`.
+The next minor version's changelog names the two extras and the `crud-app` change to `useEventStream.ts`, whose defaults
 are unchanged. kartra-ai then moves its pin in two steps: the pin alone, proven to change only its generator metadata,
 then its `extras`.
