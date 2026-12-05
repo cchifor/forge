@@ -1,18 +1,21 @@
 # Gate of ADR-016: kartra-ai's recipe regenerated with this build
 
-Date: 2026-12-05. Build: `kartrainc/forge` `feat/live-query-extra` at 89d3119d (PR #29). Plan:
+Date: 2026-12-05. Build: `kartrainc/forge` `feat/live-query-extra` at 1a0b38fb (PR #29), after review round 1. Plan:
 [2026-12-04-live-query-extra.md](2026-12-04-live-query-extra.md), section *Gate*.
 
 Result: **both runs pass.** With `extras: []` the update changes only the generator metadata. With
 `extras: [event_stream, live_query]` it adds only the extras' 22 files and their records, and records the extras.
 Neither run writes a sidecar, and a second update changes nothing.
 
+The first run, at 89d3119d, gave the same result. The round-1 fixes change what the extras' files contain, not which
+files there are: both runs list the same paths, the same records and the same answers.
+
 ## Method
 
 kartra-ai at a3cea5a (`git archive`), at its checkout path `/workspace/c4/wt/kartra-ai-forge`, in a `python:3.13.14`
 container with uv 0.11.14 and `SOURCE_DATE_EPOCH=1791742105`. Each run commits the baseline, then runs kartra's own
 entry point, `sh scripts/forge.sh --update --project-path . --json`, with
-`FORGE_REQUIREMENT="forge-cli @ git+https://github.com/kartrainc/forge.git@89d3119d065a11f0dee2c4574bfc922a3226a5ef"`.
+`FORGE_REQUIREMENT="forge-cli @ git+https://github.com/kartrainc/forge.git@1a0b38fbacd1659b7800581cc2697a5f7b89bbbb"`.
 It stages everything (`git add -A`), records the status and the diff, commits, and runs the update a second time.
 
 - **Off:** the recipe as committed (`config.frontend.extras: []`).
