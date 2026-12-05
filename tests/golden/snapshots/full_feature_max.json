@@ -652,6 +652,14 @@
       "size": 1221,
       "sha256": "7372f68352277f3a"
     },
+    "apps/frontend/src/shared/composables/eventStreamParser.test.ts": {
+      "size": 4123,
+      "sha256": "cf634393d8f362dd"
+    },
+    "apps/frontend/src/shared/composables/eventStreamParser.ts": {
+      "size": 5396,
+      "sha256": "de453f44eb150dc4"
+    },
     "apps/frontend/src/shared/composables/formatListSubtitle.test.ts": {
       "size": 925,
       "sha256": "d2e2b187f10a31e3"
@@ -659,6 +667,14 @@
     "apps/frontend/src/shared/composables/formatListSubtitle.ts": {
       "size": 1335,
       "sha256": "58176f0d3a65b647"
+    },
+    "apps/frontend/src/shared/composables/openEventStream.test.ts": {
+      "size": 16227,
+      "sha256": "24ce5cd06e12e670"
+    },
+    "apps/frontend/src/shared/composables/openEventStream.ts": {
+      "size": 13918,
+      "sha256": "9845752269b4669f"
     },
     "apps/frontend/src/shared/composables/useApiClient.ts": {
       "size": 160,
@@ -705,12 +721,12 @@
       "sha256": "49accc9614fd9de4"
     },
     "apps/frontend/src/shared/composables/useEventStream.test.ts": {
-      "size": 2405,
-      "sha256": "04a4b78a01d686e3"
+      "size": 5637,
+      "sha256": "e309b04145bccf93"
     },
     "apps/frontend/src/shared/composables/useEventStream.ts": {
-      "size": 4098,
-      "sha256": "b6c7c9642ed9bbe1"
+      "size": 6972,
+      "sha256": "49da46821427c204"
     },
     "apps/frontend/src/shared/composables/usePageHeader.test.ts": {
       "size": 2118,
