@@ -18,6 +18,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+import yaml
 
 from forge.cli.builder import _build_config
 from forge.config import (
@@ -27,7 +28,13 @@ from forge.config import (
     FrontendFramework,
     ProjectConfig,
 )
-from forge.frontend_app import application_config, layout_entries, template_answers
+from forge.frontend_app import (
+    EXTRAS,
+    application_config,
+    layout_entries,
+    resolved_extras,
+    template_answers,
+)
 from forge.generator import generate
 from forge.quality.model import read_recipe, write_recipe
 from forge.quality.update import update_owned_project
@@ -132,6 +139,7 @@ def test_crud_app_refuses_the_app_shell_settings(key: str) -> None:
         ({"extras": ["home", "wizard"]}, "Unknown extras"),
         ({"extras": ["home", "home"]}, "names an entry twice"),
         ({"extras": ["capabilities"], "auth": {"runtime": "project"}}, "need auth.runtime 'forge'"),
+        ({"extras": ["home", "live_query"]}, "'live_query' builds on 'event_stream'"),
     ],
 )
 def test_app_shell_refuses_what_it_cannot_render(overrides: dict, message: str) -> None:
@@ -606,3 +614,89 @@ def test_an_update_to_the_projects_session_dialog_takes_forges_back(tmp_path: Pa
     recorded = read_forge_toml(root / "forge.toml").provenance
     assert "apps/frontend/src/shared/composables/useSessionTimeout.ts" in recorded
     assert not set(_DIALOG) & set(recorded)
+
+
+# --- the event_stream and live_query extras (ADR-016) ---------------------------
+
+_TEMPLATE = Path(__file__).resolve().parent.parent / "forge" / "templates" / "apps" / "vue-frontend-template"
+_EVENT_STREAM_FILES = [
+    "src/shared/composables/useEventStream.ts",
+    "src/shared/composables/useEventStream.test.ts",
+    "src/shared/composables/openEventStream.ts",
+    "src/shared/composables/openEventStream.test.ts",
+    "src/shared/composables/eventStreamParser.ts",
+    "src/shared/composables/eventStreamParser.test.ts",
+]
+_LIVE_QUERY_FILES = [
+    *(f"src/shared/live/{name}.ts" for name in (
+        "index", "protocol", "createLive", "liveQuery", "bridge", "useLiveRefresh", "useLiveStatus", "testing",
+    )),
+    *(f"src/shared/live/{name}.test.ts" for name in ("protocol", "liveQuery", "bridge", "createLive")),
+    "tests/integration/live.test.ts",
+    "tests/e2e/live.spec.ts",
+    "tests/e2e/live.html",
+    "tests/e2e/live-fixture.ts",
+]
+
+
+def test_live_query_validates_beside_event_stream() -> None:
+    _frontend(extras=["home", "event_stream", "live_query"]).validate()
+
+
+def test_crud_app_leaves_live_query_out_and_keeps_its_answers() -> None:
+    crud = FrontendConfig(project_name="f", framework=FrontendFramework.VUE)
+    assert "live_query" in EXTRAS and "live_query" not in resolved_extras(crud)
+    # crud-app's extras answer is the template's historical default, unchanged.
+    copier = yaml.safe_load((_TEMPLATE / "copier.yml").read_text(encoding="utf-8"))
+    assert template_answers(crud, session_timeout=True)["extras"] == copier["extras"]["default"]
+
+
+def test_app_shell_answers_the_extras_in_registry_order() -> None:
+    fc = _frontend(extras=["live_query", "home", "event_stream"])
+    assert template_answers(fc, session_timeout=True)["extras"] == "home,event_stream,live_query"
+
+
+@pytest.fixture(scope="module")
+def live_app(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    root = _render(
+        _project(_frontend(extras=["home", "confirm", "event_stream", "live_query"])),
+        tmp_path_factory.mktemp("live"),
+    )
+    yield root / "apps" / "frontend"
+
+
+def test_the_extras_render_their_files_only_when_named(
+    live_app: Path, shell_app: Path, tmp_path: Path
+) -> None:
+    for rel in _EVENT_STREAM_FILES + _LIVE_QUERY_FILES:
+        assert (live_app / rel).is_file(), rel
+        assert not (shell_app / rel).exists(), rel
+    stream_only = _render(_project(_frontend(extras=["home", "event_stream"])), tmp_path) / "apps" / "frontend"
+    for rel in _EVENT_STREAM_FILES:
+        assert (stream_only / rel).is_file(), rel
+    for rel in _LIVE_QUERY_FILES:
+        assert not (stream_only / rel).exists(), rel
+
+
+def test_the_extras_add_files_and_change_none(live_app: Path, shell_app: Path) -> None:
+    """Every file of the render without the extras is in the render with them, byte for byte.
+
+    The answers file records the extras and differs by that line only. (The render without
+    the extras is the base's: the app_shell golden snapshot holds its bytes.)
+    """
+    def files(root: Path) -> dict[str, bytes]:
+        return {
+            p.relative_to(root).as_posix(): p.read_bytes()
+            for p in root.rglob("*")
+            if p.is_file() and "node_modules" not in p.parts and ".git" not in p.parts
+        }
+
+    without, with_extras = files(shell_app), files(live_app)
+    added = sorted(set(with_extras) - set(without))
+    assert sorted(set(without) - set(with_extras)) == []
+    assert added == sorted(_EVENT_STREAM_FILES + _LIVE_QUERY_FILES)
+    changed = [rel for rel in without if without[rel] != with_extras[rel]]
+    assert changed == [".copier-answers.yml"]
+    before = without[".copier-answers.yml"].decode().splitlines()
+    after = with_extras[".copier-answers.yml"].decode().splitlines()
+    assert [line for line in after if line not in before] == ["extras: home,confirm,event_stream,live_query"]
