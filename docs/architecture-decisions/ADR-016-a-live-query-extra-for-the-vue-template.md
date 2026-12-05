@@ -58,8 +58,15 @@ channel, and its own docstring rules out a shared multi-tenant bus.
      across connections and interruptions, as a floor with jitter on top.
      Server reconnect delays have a 500 ms floor; `retry:` and `bye.retry_ms`
      are capped by the policy (30 s by default), itself bounded to 500 ms–10 min.
-     `Retry-After` adds jitter and caps the total at 10 min. Heartbeat-derived
-     watchdogs use 500 ms–10 min too, below the native 2^31−1 ms timer limit.
+     The floor is capped before adding jitter, so the spread survives at the
+     ceiling: `retry:` waits at most twice the policy cap (60 s by default).
+     `Retry-After` caps its floor at 10 min, then adds jitter up to the policy
+     cap (10 min 30 s maximum by default, 20 min at the largest policy cap).
+     With a fixed schedule, the added delay is also bounded by 10 min.
+     Heartbeat-derived watchdogs use 500 ms–10 min too, below the native
+     2^31−1 ms timer limit. `clampStreamDelay` raises nonzero idle timeouts and
+     `reconnect(0)` to 500 ms; a zero idle timeout disables the watchdog, and
+     `reconnect()` without a delay connects immediately.
      Non-finite JSON durations are rejected; overflowing numeric SSE/header
      delays saturate at the ceiling. Empty ids reset the reconnect cursor, and
      id-only completed blocks update it too.
@@ -87,7 +94,7 @@ channel, and its own docstring rules out a shared multi-tenant bus.
      is required. `scope` returns the
      query-key prefix of the current tenant (or `[]`), `headers` the request
      headers, and `enabled` whether a stream should run.
-   - **`liveQuery(options, { topics, ids? })`.** It merges `{ live }` into the
+   - **`liveQuery(options, { topics, ids?, reconcile? })`.** It merges `{ live }` into the
      query's existing `meta`, keeping every other key, and changes nothing
      else. It declares no `Register` augmentation: the template's
      `query-client.ts` already declares `queryMeta`, and a second
@@ -96,16 +103,16 @@ channel, and its own docstring rules out a shared multi-tenant bus.
      `fetchQuery` replaces the entry's options, including `meta`. Plain, ref,
      getter and reactive options retain their reactivity through `useQuery`.
      `useLiveRefresh({ live, topics, refresh })` serves stores that are not a
-     single query. Each registration binds to that live instance and its scope
-     at registration; scope is checked before scheduling and executing. A
-     retained A registration is dormant in B and eligible again on return to A.
-     Register again to follow a different scope.
+     single query. It watches that live instance's scope hash and replaces its
+     registration on a change, including `[]` resolving to a tenant. Each
+     registration belongs only to the current scope; scope is checked before
+     scheduling and executing, and a reset drops pending work from the old scope.
      `useLiveStatus()` serves tests and telemetry.
    - **The bridge's matching.**
      - A query matches a hint when its key starts with `scope`, it lists the
        topic, the hint's ids intersect its declared ids (or either side has
        none), and it is polling.
-     - A query is polling when at least one of its observers'
+     - A query is polling when at least one of its enabled observers'
        `refetchInterval` resolves to a number and the tab is visible, unless
        that observer sets `refetchIntervalInBackground`. Every observer is
        considered, not only the options last written to the cache entry. In
@@ -117,13 +124,21 @@ channel, and its own docstring rules out a shared multi-tenant bus.
      - A consumer re-reads on `hello` and `gap` only when it opts in with
        `reconcile: true`. Such a consumer also takes hints while it does not
        poll, in a visible tab, when none of the query's enabled observers
-       configures a `refetchInterval`. A configured interval resolving to
-       false (a function returning false included) closes the gate for every
-       observer of the query: hints, `hello` and `gap` read nothing,
-       reconciliation or not. Gates are checked again when a read is due.
+       configures a `refetchInterval`. If no enabled observer polls, any enabled
+       observer's configured interval whose gate is closed holds the query:
+       hints, `hello` and `gap` read nothing, reconciliation included. Another
+       enabled observer with an open polling interval permits the read: the
+       hint only brings forward a read that observer would make anyway (parity).
+       Literal `refetchInterval: false` is a configured closed gate, because
+       vue-query unwraps a ref-based gate to literal false at the observer.
+       Thus `refetchInterval: () => live ? false : n` (poll only when the stream
+       is down) holds reconciliation while live, unless another enabled observer
+       polls. Gates are checked again when a read is due.
      - On return to a visible tab, non-polling reconciling queries and stores
        make up reads marked stale or skipped while hidden, respecting spacing
-       and gates. Polling consumers keep their next-poll behaviour.
+       and gates, considering only enabled observers. At fire time, a catch-up
+       read is skipped if a focus refetch or another read has already cleared
+       the query's invalidation. Polling consumers keep their next-poll behaviour.
      - Each consumer has a 250 ms trailing debounce (2 s maximum). A consumer
        already reading keeps its reconciliation eligibility, is marked dirty
        and re-reads after that read, never cancelled. A gap spread cannot

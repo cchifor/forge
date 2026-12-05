@@ -63,13 +63,45 @@ Codex and Fable reviewed the pull request. The accepted findings and what change
 - **Bridge.** B1: a reconciling consumer that turns dirty during a read keeps its eligibility. B2: a non-polling
   reconciling consumer makes up, on return to a visible tab, a read it missed while hidden; pollers wait for their next
   poll. B3: an equal `enabled` or scope value does not reconnect. B4: `useLiveRefresh({ live, … })` binds a store to
-  that instance and its scope at registration, so a store of tenant A never runs for B. B5: a configured interval whose
-  gate is closed holds the query for every observer, reconciliation included, and is checked again when a read is
-  due. B7: a `gap` spread never postpones a pending hint. B8: ref, getter and reactive options stay reactive through
+  that instance and its scope at registration, so a store of tenant A never runs for B (round 2 follows scope changes).
+  B5: if no enabled observer polls, any enabled observer's configured closed gate holds the query, reconciliation
+  included. Another enabled observer with an open interval permits reads by polling parity. Gates are checked
+  again when a read is due. B7: a `gap` spread never postpones a pending hint. B8: ref, getter and reactive options stay reactive through
   `liveQuery`.
 - **Docs.** The `liveQuery.ts` comment; `queryClient` in ADR-016's `createLive` signature.
 - **Rejected.** B6, stop hint-driven reads in a hidden tab for an observer with `refetchIntervalInBackground`: that
   observer reads in the background anyway, and the hint only brings its read forward. ADR-016 states the exception.
+
+## Review round 2
+
+Final review; the accepted findings and their regression coverage in the existing rendered test files:
+
+- **R2-1.** `useLiveRefresh` watches the live instance's scope hash and replaces its registration on changes.
+  Stores registered under `[]` now refresh when the tenant resolves; retained stores follow A → B → A. Each
+  registration belongs only to the current scope, and resets drop pending reads and frames from earlier streams.
+- **R2-2.** Cap server floors before adding jitter, preserving spread when `retry:` reaches the policy cap or
+  `Retry-After` reaches 10 min, including overflowing values. The maximum is twice the policy cap for `retry:`
+  (60 s by default), or 10 min plus the cap for `Retry-After` (10 min 30 s by default, at most 20 min).
+  Fixed-schedule added delays are bounded by 10 min too.
+- **R2-3.** Hidden catch-up and read eligibility use the same enabled observers. A disabled observer's interval
+  must not suppress a non-polling reconciler's catch-up, whether the hint arrives hidden or hiding occurs during debounce.
+- **R2-4.** At fire time, skip catch-up when the query's invalidation has already been cleared. This avoids a
+  second read after TanStack's focus refetch; a fresh hint still requests its own read.
+- **R2-5.** On `openEventStream` only, propagate completed-block cursor updates into `useEventStream.lastEventId`,
+  including id-only blocks and empty resets. The default fetch-event-source path is unchanged.
+- **R2-6.** Capture and clear `Retry-After` before calling `onError`, so a callback's `reconnect()` cannot carry
+  that failed attempt's delay into a later failure.
+- **Documented, no gate behavior change: open poller parity.** An enabled observer with an open interval permits
+  a read even when another enabled observer has a closed gate and reconciliation is enabled: a hint only brings
+  forward the open observer's next read. If no enabled observer polls, any enabled observer's configured closed
+  gate holds the query, reconciliation included. A regression test records the open-poller case.
+- **Documented, no gate behavior change: literal false.** `refetchInterval: false` is a configured closed gate;
+  vue-query unwraps ref-based gates to literal false at the observer. Treating it as unset would bypass that gate.
+  Thus `refetchInterval: () => live ? false : n` holds reconciliation while live unless another enabled observer polls.
+
+ADR-016's `liveQuery` signature includes `reconcile?`; the guide's store example follows scope changes. Transport
+docs state that idle timeouts also bound connection setup and that `clampStreamDelay` raises nonzero idle timeouts
+and `reconnect(0)` to 500 ms (zero disables the watchdog; an omitted reconnect delay connects immediately).
 
 ## Gate
 

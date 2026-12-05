@@ -240,7 +240,14 @@ files: nothing generated imports them, and the project composes them.
   and event bounds, or `headers` as a function called on every connect. That
   transport checks the status and `Content-Type` before it parses anything,
   honours `retry:`, `Retry-After` and `online`, and on a 401 or 403 backs off
-  without calling any session endpoint.
+  without calling any session endpoint. Server floors are capped before adding
+  jitter, preserving spread at the ceiling: `retry:` waits at most twice the
+  policy cap (60 s by default); `Retry-After` waits at most 10 min plus that cap
+  (10 min 30 s by default, up to 20 min). Fixed-schedule added delays are capped
+  at 10 min too. The idle watchdog also bounds connection setup.
+  `clampStreamDelay` raises nonzero idle timeouts and `reconnect(0)` to 500 ms;
+  zero disables the idle watchdog, and `reconnect()` connects immediately.
+  On this transport, `lastEventId` follows id-only blocks and empty `id:` resets.
 - **The protocol**, version 1: SSE events whose `data` is JSON. `hello {v, topics,
   heartbeat_s, rotate_in_s}` once the subscription is live, `hint {topic, ids?}`,
   `status {topics}`, `gap {spread_ms}`, `bye {reason, retry_ms}`, and a keepalive
@@ -248,20 +255,29 @@ files: nothing generated imports them, and the project composes them.
   version stops the stream, and the queries keep polling.
 - **The bridge.** A hint re-reads a query whose key starts with the scope, whose
   `liveQuery` declaration lists the topic (and whose ids, if any, meet the hint's),
-  while one of its observers polls in a visible tab: through that observer, as its
+  while one of its enabled observers polls in a visible tab: through that observer, as its
   next poll would. In a hidden tab it is only marked stale, unless an observer
   polls with `refetchIntervalInBackground`; without an enabled observer it is
   only marked stale too. A query with no interval configured is left alone unless
   it declares `reconcile: true`, which also re-reads it on `hello` and `gap` and
-  makes up hidden-tab reads on return. A configured closed gate blocks those
-  reads. Store registrations bind to the supplied live instance and its current
-  scope; register again to follow a different tenant. A consumer's
+  makes up hidden-tab reads on return, unless a focus refetch or another read
+  already cleared the invalidation. Only enabled observers count. If none polls,
+  any enabled observer's configured closed gate holds the query, reconciliation
+  included. Another enabled observer with an open polling interval permits a
+  hint-driven read: it only brings forward that observer's next read (parity).
+  Literal `refetchInterval: false` counts as a configured closed gate, since
+  vue-query unwraps ref-based gates to false at the observer. The pattern
+  `refetchInterval: () => live ? false : n` (poll only when the stream is down)
+  therefore holds reconciliation while live, unless another enabled observer
+  polls. Store registrations watch the supplied live instance's scope hash and
+  re-register on changes, including `[]` resolving to a tenant; old pending
+  work is dropped and only the current scope can refresh the store. A consumer's
   hint-driven reads are debounced (250 ms, at most 2 s) and at least 5 s apart,
   and a read in flight is never cancelled.
 
 ```ts
 // Where the signed-in shell mounts (a layout wrapper's setup, for one):
-import { createLive } from '@/shared/live'
+import { createLive, useLiveRefresh } from '@/shared/live'
 
 const live = createLive({
   url: '/api/live/v1/stream',
@@ -275,7 +291,8 @@ const live = createLive({
 useQuery(liveQuery({ queryKey, queryFn, refetchInterval: 60_000, meta: { suppressToast: true } },
   { topics: ['orders'] }))
 
-// A store that is not one query:
+// Register once, even before tenant resolves. This follows later tenant changes;
+// store.reload() must read the current tenant, just as the store's polling does.
 useLiveRefresh({ live, topics: ['orders'], refresh: () => store.reload(), polling: () => store.watching })
 
 // In a test (Vitest): frames take the real path, without a network.

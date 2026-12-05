@@ -51,7 +51,7 @@ export interface UseEventStreamOptions {
   reconnect?: ReconnectPolicy
   /** forge's transport: close while the tab is hidden (after 30 s, or `hiddenDelayMs`). */
   visibleOnly?: boolean | { hiddenDelayMs: number }
-  /** forge's transport: reconnect a stream that sends nothing for this long. */
+  /** forge's transport: bound connection setup and stream silence; nonzero values have a 500 ms floor. */
   idleTimeoutMs?: number
   /** forge's transport: the longest line accepted. */
   maxLineLength?: number
@@ -104,12 +104,10 @@ function useForgeTransport(opts: UseEventStreamOptions): UseEventStreamResult {
       connection.value = CONNECTION[state]
     },
     onError: (err) => console.warn('event-stream error', err),
-    onMessage: (msg) => {
-      if (msg.id) {
-        lastEventId.value = msg.id
-      }
-      opts.onMessage(msg)
+    onLastEventId: (id) => {
+      lastEventId.value = id
     },
+    onMessage: (msg) => opts.onMessage(msg),
   })
 
   const disconnect = () => {

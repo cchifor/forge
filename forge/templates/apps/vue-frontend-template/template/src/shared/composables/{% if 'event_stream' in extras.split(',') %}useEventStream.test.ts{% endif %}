@@ -119,6 +119,31 @@ describe('useEventStream on forge transport', () => {
     expect(r.connection.value).toBe('closed')
   })
 
+  it('tracks id-only blocks and empty id resets on forge transport', async () => {
+    let controller!: ReadableStreamDefaultController<Uint8Array>
+    const body = new ReadableStream<Uint8Array>({ start(c) { controller = c } })
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, { headers: { 'Content-Type': 'text/event-stream' } })))
+    const onMessage = vi.fn()
+    const r = useEventStream({ url: '/sse', initialLastEventId: 'old', onMessage, reconnect: {}, autoDisconnectOnUnmount: false })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(captured).toBeNull()
+    expect(r.lastEventId.value).toBe('old')
+    for (const id of ['next', '']) {
+      controller.enqueue(new TextEncoder().encode(`id: ${id}\n\n`))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(r.lastEventId.value).toBe(id)
+      expect(onMessage).not.toHaveBeenCalled()
+    }
+    controller.enqueue(new TextEncoder().encode('id: data-id\ndata: hi\n\n'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(r.lastEventId.value).toBe('data-id')
+    controller.enqueue(new TextEncoder().encode('id:\ndata: reset\n\n'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(r.lastEventId.value).toBe('')
+    expect(onMessage).toHaveBeenCalledTimes(2)
+    r.disconnect()
+  })
+
   it('keeps the 2s/5s/10s budget on forge transport unless reconnect is set', async () => {
     const fetchMock = vi.fn().mockRejectedValue(new TypeError('offline'))
     vi.stubGlobal('fetch', fetchMock)

@@ -73,6 +73,8 @@ export interface CreateLiveOptions {
 }
 
 export interface Live {
+  /** Reactive hash of the current query-key scope, for store registrations. */
+  readonly scopeHash: string
   /** Register a store against this live instance and its current scope. */
   registerRefresher: Bridge['registerRefresher']
   readonly status: Readonly<Ref<LiveStatus>>
@@ -244,5 +246,10 @@ export function createLive(options: CreateLiveOptions): Live {
 
   if (getCurrentScope()) onScopeDispose(stop)
 
-  return { status: useLiveStatus(), registerRefresher: bridge.registerRefresher, stop }
+  return {
+    get scopeHash() { return hashKey(options.scope()) },
+    status: useLiveStatus(),
+    registerRefresher: bridge.registerRefresher,
+    stop,
+  }
 }

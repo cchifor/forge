@@ -11,10 +11,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   its bounded event-stream parser in `eventStreamParser.ts`; no dependency added): `fetch` with an abort signal, a
   status and `Content-Type` check before anything is parsed, an idle watchdog, unbounded full-jitter reconnects with a
   cap (`retry:`, `Retry-After`, `online`), a visible-tab-only mode, and headers from a function called on each
-  connect. A 401 or 403 backs off and calls no session endpoint. The idle watchdog also bounds connection setup; the
-  last `retry:` persists across connections as a floor under the jittered backoff; server delays (`retry:`,
-  `Retry-After`, `bye`, the heartbeat's watchdog) are bounded to 500 ms–10 min; every `data:` line counts toward the
-  event bound; an id-only block or an empty `id:` updates the reconnect cursor. `useEventStream` runs on it only when an option asks
+  connect. A 401 or 403 backs off and calls no session endpoint. The idle watchdog also bounds connection setup.
+  Server delays (`retry:`, `Retry-After`, `bye`, the heartbeat's watchdog) are bounded to 500 ms–10 min; nonzero idle
+  timeouts and `reconnect(0)` are raised to 500 ms. The last `retry:` persists across connections as a floor under
+  the jittered backoff. A floor is capped before the jitter is added, so the spread survives at the ceiling: `retry:`
+  waits at most twice the policy cap, `Retry-After` at most 10 min plus that cap (60 s and 10 min 30 s by default),
+  and `Retry-After` is cleared before error callbacks can reconnect. Every `data:` line counts toward the event bound;
+  id-only blocks and empty `id:` resets update the reconnect cursor and, on this transport, `useEventStream`'s
+  `lastEventId`. `useEventStream` runs on it only when an option asks
   for it (`reconnect`, `visibleOnly`, `idleTimeoutMs`, `maxLineLength`, `maxEventLength`, or `headers` as a
   function); without them it keeps `@microsoft/fetch-event-source` and its 2, 5 and 10 s retries, unchanged
   ([ADR-016](docs/architecture-decisions/ADR-016-a-live-query-extra-for-the-vue-template.md)).
@@ -23,8 +27,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   `liveQuery(options, { topics, ids?, reconcile? })`, which merges `{ live }` into a query's `meta`, a bridge that
   re-reads a matching query while it polls in a visible tab (debounced, at least 5 s apart, never cancelling a read;
   a query with `reconcile: true` and no configured interval also re-reads on `hello` and `gap` and makes up a read
-  missed while hidden), `useLiveRefresh({ live, topics, refresh })` for stores, bound to that instance and its scope
-  at registration, `useLiveStatus`, and `installFakeLive` for tests. Both extras only add files: nothing generated
+  missed while hidden, considering only enabled observers and skipping catch-up already satisfied by a focus read).
+  If no enabled observer polls, any enabled observer's configured closed gate (literal `false` included) holds
+  reconciliation; an open poller permits reads by polling parity. `useLiveRefresh({ live, topics, refresh })` for
+  stores follows that instance's scope changes and drops old pending work; `useLiveStatus` and `installFakeLive`
+  serve telemetry and tests. Both extras only add files: nothing generated
   imports them, and an `app-shell` render without them is unchanged.
 - **Changed, `crud-app`:** it renders every extra but `live_query`, so an update brings `openEventStream.ts`,
   `eventStreamParser.ts` and their tests, and changes `useEventStream.ts` and its test; `useEventStream`'s defaults

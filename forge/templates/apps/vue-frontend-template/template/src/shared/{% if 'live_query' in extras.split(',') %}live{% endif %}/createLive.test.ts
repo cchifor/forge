@@ -285,19 +285,52 @@ it.each([[0.00001, 500], [Number.MAX_VALUE, 600_000]])('bounds the heartbeat wat
   expect(fake.idleTimeoutMs).toBe(expected)
 })
 
-it('retains a useLiveRefresh registration only for its original tenant', async () => {
-  const instance = start()
+it('refreshes a store registered before its tenant is known', async () => {
+  vendor.value = null
+  const instance = start({ enabled: () => vendor.value !== null })
   const refresh = vi.fn()
   const stop = useLiveRefresh({ live: instance, topics: ['orders'], refresh })
-  vendor.value = 'b'
-  await nextTick()
-  fake.hint('orders')
-  await vi.advanceTimersByTimeAsync(250)
-  expect(refresh).not.toHaveBeenCalled()
   vendor.value = 'a'
   await nextTick()
   fake.hint('orders')
   await vi.advanceTimersByTimeAsync(250)
   expect(refresh).toHaveBeenCalledTimes(1)
   stop()
+})
+
+it('moves a store registration through A → B → A, dropping pending work and old frames', async () => {
+  const streams: LiveSourceOptions[] = []
+  setLiveSourceFactory((options) => {
+    streams.push(options)
+    return { close() {}, reconnect() {}, setIdleTimeout() {} }
+  })
+  const instance = start()
+  const refresh = vi.fn(() => vendor.value)
+  const stop = useLiveRefresh({ live: instance, topics: ['orders'], refresh })
+  const hint = { id: '', event: 'hint', data: '{"topic":"orders"}' }
+  streams[0]!.onMessage(hint)
+  vendor.value = 'b'
+  await nextTick()
+  streams[0]!.onMessage(hint)
+  await vi.advanceTimersByTimeAsync(250)
+  expect(refresh).not.toHaveBeenCalled()
+  streams[1]!.onMessage(hint)
+  await vi.advanceTimersByTimeAsync(250)
+  expect(refresh.mock.results.map((r) => r.value)).toEqual(['b'])
+  streams[1]!.onMessage(hint) // Pending B work must not follow the store to A.
+  vendor.value = 'a'
+  await nextTick()
+  streams[0]!.onMessage(hint)
+  streams[1]!.onMessage(hint)
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(refresh).toHaveBeenCalledTimes(1)
+  streams[2]!.onMessage(hint)
+  await vi.advanceTimersByTimeAsync(250)
+  expect(refresh.mock.results.map((r) => r.value)).toEqual(['b', 'a'])
+  stop()
+  vendor.value = 'b'
+  await nextTick()
+  streams[3]!.onMessage(hint)
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(refresh).toHaveBeenCalledTimes(2)
 })

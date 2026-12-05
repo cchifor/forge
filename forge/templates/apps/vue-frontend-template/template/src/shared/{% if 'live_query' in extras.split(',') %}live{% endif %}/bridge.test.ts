@@ -201,8 +201,8 @@ describe('the bridge: what a hint does to a query', () => {
     const { queryFn, observer } = observe(['app', 'a', 'x'], { topics: ['t'] }, { ...POLL, meta: { suppressToast: true } })
     await settle()
     expect(observer.options.meta).toEqual({ suppressToast: true, live: { topics: ['t'] } })
-    await client.fetchQuery({ queryKey: ['app', 'a', 'x'], queryFn, meta: { other: 1 }, staleTime: 0 })
-    expect(observer.getCurrentQuery().meta).toEqual({ other: 1 })
+    await client.fetchQuery({ queryKey: ['app', 'a', 'x'], queryFn, meta: { suppressToast: false }, staleTime: 0 })
+    expect(observer.getCurrentQuery().meta).toEqual({ suppressToast: false })
     bridge.hint('t')
     await vi.advanceTimersByTimeAsync(250)
     expect(queryFn).toHaveBeenCalledTimes(3)
@@ -399,6 +399,60 @@ describe('the bridge: stores (useLiveRefresh)', () => {
 })
 
 describe('bridge regressions', () => {
+  it.each([false, true])('ignores a disabled poller for hidden catch-up (hidden during debounce: %s)', async (duringDebounce) => {
+    const key = ['app', 'a', 'r']
+    const { queryFn, observer } = observe(key, { topics: ['t'], reconcile: true }, { refetchOnWindowFocus: false })
+    observe(key, null, { enabled: false, refetchInterval: 60_000 }, queryFn)
+    await settle()
+    if (!duringDebounce) focusManager.setFocused(false)
+    bridge.hint('t')
+    focusManager.setFocused(false)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(queryFn).toHaveBeenCalledTimes(1)
+    expect(observer.getCurrentQuery().state.isInvalidated).toBe(true)
+    focusManager.setFocused(true)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(queryFn).toHaveBeenCalledTimes(2)
+    expect(reads).toEqual(['hint'])
+  })
+
+  it('lets a focus refetch satisfy a hidden hint, but still reads for a new hint', async () => {
+    client.mount()
+    cleanups.push(() => client.unmount())
+    const { queryFn, observer } = observe(['app', 'a', 'r'], { topics: ['t'], reconcile: true }, { refetchOnWindowFocus: true })
+    await settle()
+    focusManager.setFocused(false)
+    bridge.hint('t')
+    expect(observer.getCurrentQuery().state.isInvalidated).toBe(true)
+    focusManager.setFocused(true)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(queryFn).toHaveBeenCalledTimes(2)
+    expect(observer.getCurrentQuery().state.isInvalidated).toBe(false)
+    expect(reads).toEqual([])
+
+    focusManager.setFocused(false)
+    bridge.hint('t')
+    focusManager.setFocused(true)
+    await settle() // Focus read completes before the catch-up debounce.
+    expect(queryFn).toHaveBeenCalledTimes(3)
+    bridge.hint('t') // A fresh visible hint still needs its own read.
+    await vi.advanceTimersByTimeAsync(250)
+    expect(queryFn).toHaveBeenCalledTimes(4)
+    expect(reads).toEqual(['hint'])
+  })
+
+  it.each([false, () => false] as const)('reads through an open poller despite another observer’s closed gate: %s', async (gate) => {
+    const key = ['app', 'a', 'r']
+    const queryFn = vi.fn(async () => 'data')
+    observe(key, { topics: ['t'], reconcile: true }, { refetchInterval: gate }, queryFn)
+    observe(key, null, POLL, queryFn)
+    await settle()
+    bridge.hint('t')
+    await vi.advanceTimersByTimeAsync(250)
+    expect(queryFn).toHaveBeenCalledTimes(2)
+    expect(reads).toEqual(['hint'])
+  })
+
   it('retains reconciliation while a non-polling query is dirty during a fetch', async () => {
     let finish!: (value: string) => void
     const queryFn = vi.fn(() => new Promise<string>((resolve) => { finish = resolve }))

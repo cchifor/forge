@@ -500,6 +500,61 @@ describe('transport regression boundaries', () => {
     },
   )
 
+  it.each(['30000', '9'.repeat(400)])('keeps jitter above the retry ceiling for %s', async (retry) => {
+    const delays: number[] = []
+    for (const random of [0.25, 0.75]) {
+      const s = stream()
+      fetchMock.mockReset().mockResolvedValueOnce(s.response).mockResolvedValueOnce(stream().response)
+      vi.spyOn(Math, 'random').mockReturnValue(random)
+      open({ reconnect: { baseMs: 30_000, capMs: 30_000 } })
+      await settle()
+      s.push(`retry: ${retry}\n\n`)
+      s.end()
+      await settle()
+      const delay = 30_000 + random * 30_000
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(delay).toBeGreaterThanOrEqual(30_000)
+      expect(delay).toBeLessThan(60_000)
+      delays.push(delay)
+      handle!.close()
+    }
+    expect(delays[0]).not.toBe(delays[1])
+  })
+
+  it.each(['600', '9'.repeat(400)])('keeps jitter above the Retry-After ceiling for %s', async (retryAfter) => {
+    for (const random of [0.25, 0.75]) {
+      fetchMock.mockReset().mockResolvedValueOnce(reply(503, { 'Retry-After': retryAfter })).mockResolvedValueOnce(stream().response)
+      vi.spyOn(Math, 'random').mockReturnValue(random)
+      open({ reconnect: { baseMs: 30_000, capMs: 30_000 } })
+      await settle()
+      const delay = 600_000 + random * 30_000
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(delay).toBeGreaterThanOrEqual(600_000)
+      expect(delay).toBeLessThan(630_000)
+      handle!.close()
+    }
+  })
+
+  it('does not carry Retry-After into a reconnect started by onError', async () => {
+    fetchMock.mockResolvedValueOnce(reply(503, { 'Retry-After': '600' }))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(stream().response)
+    vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    open({ reconnect: {}, onError(error) { if (error.status === 503) handle!.reconnect() } })
+    await settle()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(499)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
   it('adds jitter after Retry-After, and bounds zero and overflow', async () => {
     expect(parseRetryAfter('0')).toBe(500)
     expect(parseRetryAfter('9'.repeat(400))).toBe(600_000)

@@ -12,15 +12,18 @@
  *   the schedule. With a `ReconnectPolicy` there is no budget: the n-th failure
  *   in a row waits a random time up to `min(capMs, baseMs × 2^n)`, and the count
  *   resets once a stream has stayed open `resetAfterMs`. A stream the server
- *   interrupts keeps its last `retry:` as a floor plus jitter, under the policy
- *   cap. `Retry-After` also adds jitter, under the 10 minute server-delay cap.
+ *   interrupts keeps its last `retry:` as a capped floor plus jitter (at most
+ *   twice the policy cap). `Retry-After` caps its floor at 10 minutes, then adds
+ *   jitter up to the policy cap. Capping the floor preserves the random spread.
  *   Going back `online` reconnects within `onlineJitterMs`.
  * - **401 and 403.** They back off like any failure. The transport never
  *   calls a session endpoint, never refreshes a token and never signs anyone
  *   out: the application's own requests stay the only path that does.
  * - **Idle.** The watchdog covers connection setup too. With `idleTimeoutMs`,
  *   a stream that delivers no byte (a keepalive comment counts) for that long
- *   is closed and reconnected.
+ *   is closed and reconnected. Nonzero idle timeouts and `reconnect(0)` are
+ *   raised to the 500 ms floor by `clampStreamDelay`; an omitted reconnect
+ *   delay connects immediately, and a zero idle timeout disables the watchdog.
  * - **Hidden tab.** With `visibleOnly`, the stream closes after the tab stays
  *   hidden `hiddenDelayMs` and opens again when it is visible.
  */
@@ -58,7 +61,7 @@ export interface EventStreamError {
 export interface ReconnectPolicy {
   /** Ceiling of the first delay. Default 1 000 ms. */
   baseMs?: number
-  /** Ceiling of every delay. Default 30 000 ms. */
+  /** Ceiling of backoff and the retry floor separately. Default 30 000 ms. */
   capMs?: number
   /** A stream open this long resets the backoff. Default 60 000 ms. */
   resetAfterMs?: number
@@ -82,6 +85,8 @@ export interface OpenEventStreamOptions {
   headers?: EventStreamHeaders
   /** Sent as `Last-Event-ID` on the first connect; later connects send the last id received. */
   initialLastEventId?: string
+  /** Cursor after every completed block, including id-only blocks and empty resets. */
+  onLastEventId?: (id: string) => void
   /** Default: `{ schedule: [2000, 5000, 10000] }`, `useEventStream`'s budget. */
   reconnect?: ReconnectPolicy | ReconnectSchedule
   /** Close while the tab is hidden: `true` after 30 s, or after `hiddenDelayMs`. */
@@ -100,7 +105,7 @@ export interface OpenEventStreamOptions {
 export interface EventStreamHandle {
   readonly state: EventStreamState
   readonly lastEventId: string
-  /** Drop the connection; omitted delay means now, supplied delays are clamped. */
+  /** Drop the connection; omitted delay means now, supplied delays (even 0) have a 500 ms floor. */
   reconnect(delayMs?: number): void
   /** Change the idle watchdog, for example to twice the server's announced heartbeat. */
   setIdleTimeout(ms: number): void
@@ -228,6 +233,8 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
     if (disposed || token !== attempt) return
     abortAttempt()
     const next = attempt
+    const retryAfter = retryAfterMs
+    retryAfterMs = undefined
     options.onError?.(error)
     if (!current(next) || state === 'paused') return
     const delay = backoff()
@@ -235,10 +242,9 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
       setState('error')
       return
     }
-    const floor = Math.max(serverRetryMs ?? 0, retryAfterMs ?? 0)
-    const cap = retryAfterMs === undefined ? retryCap : MAX_SERVER_DELAY_MS
-    retryAfterMs = undefined
-    scheduleConnect(floor ? Math.min(floor + delay, cap) : delay)
+    const floor = Math.max(serverRetryMs ?? 0, retryAfter ?? 0)
+    const cap = retryAfter === undefined ? retryCap : MAX_SERVER_DELAY_MS
+    scheduleConnect(floor ? Math.min(floor, cap) + Math.min(delay, retryCap) : delay)
   }
 
   const resolveHeaders = async (): Promise<Record<string, string>> => {
@@ -258,7 +264,9 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
         if (current(token)) serverRetryMs = clampStreamDelay(ms, retryCap)
       },
       onLastEventId: (id) => {
-        if (current(token)) lastEventId = id
+        if (!current(token)) return
+        lastEventId = id
+        options.onLastEventId?.(id)
       },
       onMessage: (message) => {
         if (!current(token)) return

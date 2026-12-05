@@ -14,8 +14,8 @@
  *   background too. A polling query is read again, through that observer: the
  *   same options and the same request as its next poll.
  * - A query that would poll but whose tab is hidden is only marked stale.
- * - Only a query with no interval configured may reconcile without polling.
- *   A configured interval whose gate is closed never permits a read.
+ * - With no enabled poller, any enabled observer's configured closed gate
+ *   holds the query, reconciliation included. An open poller permits a read.
  * - On return to a visible tab, non-polling reconcilers make up skipped reads;
  *   polling consumers wait for their next poll.
  * - A query with no enabled observer is only marked stale.
@@ -27,8 +27,8 @@
  * ends; nothing is cancelled.
  *
  * **`hello` and `gap`.** Only consumers that declared `reconcile: true` read
- * again (on `gap` at a random moment within its spread). A poller whose gate
- * is closed is never taken for such a consumer.
+ * again (on `gap` at a random moment within its spread). Without an enabled
+ * poller, a configured closed gate holds reconciliation too.
  */
 import {
   focusManager,
@@ -100,6 +100,9 @@ const enabledOf = (observer: QueryObserver, query: Query) => {
   return (typeof enabled === 'function' ? enabled(query) : enabled) !== false
 }
 
+const enabledObservers = (query: Query) =>
+  (query.observers as unknown as QueryObserver[]).filter((o) => enabledOf(o, query))
+
 const intervalOf = (observer: QueryObserver, query: Query) => {
   const interval = observer.options.refetchInterval as unknown
   const value = typeof interval === 'function' ? interval(query) : interval
@@ -120,15 +123,15 @@ function declarationsOf(query: Query): LiveDeclaration[] {
 
 /** The observer a read goes through, and whether the query reads, goes stale or is left alone. */
 function judge(query: Query, reconcile: boolean): { mode: Mode; observer?: QueryObserver } {
-  const observers = (query.observers as unknown as QueryObserver[]).filter((o) => enabledOf(o, query))
+  const observers = enabledObservers(query)
   if (observers.length === 0) return { mode: 'stale' }
   const pollers = observers.filter((o) => intervalOf(o, query) !== null)
   const background = pollers.find((o) => o.options.refetchIntervalInBackground)
   if (background) return { mode: 'read', observer: background }
   const visible = focusManager.isFocused()
   if (pollers.length > 0) return visible ? { mode: 'read', observer: pollers[0] } : { mode: 'stale' }
-  // A configured interval whose gate is closed holds the query for every observer:
-  // reconciliation reads only a query none of whose observers configures one.
+  // No enabled observer polls: any enabled observer's configured gate holds
+  // reconciliation too. Literal false includes vue-query's unwrapped ref gates.
   const gated = observers.some((o) => o.options.refetchInterval !== undefined)
   if (reconcile && !gated) return visible ? { mode: 'read', observer: observers[0] } : { mode: 'stale' }
   return { mode: 'skip' }
@@ -208,6 +211,12 @@ export function createBridge(options: BridgeOptions): Bridge {
       slots.delete(key)
       return
     }
+    if (slot.resume && !query.state.isInvalidated) {
+      // A focus refetch (or another read) already satisfied the hidden hint.
+      slot.resume = false
+      slot.reconcile = false
+      return
+    }
     const { mode, observer } = judge(query, slot.reconcile)
     if (mode === 'stale') {
       markStale(query)
@@ -285,6 +294,7 @@ export function createBridge(options: BridgeOptions): Bridge {
 
   const offer = (key: string, cause: ReadCause, reconcile: boolean, delay = 0) => {
     const slot = slotOf(key)
+    slot.resume = false // A new hint or reconciliation still needs its own read.
     slot.cause = cause
     slot.reconcile ||= reconcile
     schedule(key, slot, delay)
@@ -293,7 +303,8 @@ export function createBridge(options: BridgeOptions): Bridge {
   const rememberHidden = (key: string, cause: ReadCause, reconcile: boolean, query: Query) => {
     if (!reconcile || focusManager.isFocused()) return
     // Pollers (including closed gates) keep their normal next-poll behaviour.
-    if (!query.observers.length || query.observers.some((o) => o.options.refetchInterval !== undefined)) return
+    const observers = enabledObservers(query)
+    if (!observers.length || observers.some((o) => o.options.refetchInterval !== undefined)) return
     const slot = slotOf(key)
     slot.cause = cause
     slot.reconcile = true
@@ -304,7 +315,6 @@ export function createBridge(options: BridgeOptions): Bridge {
     if (!focused) return
     for (const [key, slot] of slots) {
       if (!slot.resume) continue
-      slot.resume = false
       schedule(key, slot)
     }
   })

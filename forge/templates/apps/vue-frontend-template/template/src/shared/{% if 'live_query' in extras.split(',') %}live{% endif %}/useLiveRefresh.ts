@@ -6,9 +6,9 @@
  *
  * Call it in a component's setup or an effect scope (it stops with them), or
  * keep the returned function and call it to stop. The registration belongs to
- * `live` and its scope at registration; register again for a different scope.
+ * `live` and follows its current scope, dropping pending work on each switch.
  */
-import { getCurrentScope, onScopeDispose } from 'vue'
+import { getCurrentScope, onScopeDispose, watch } from 'vue'
 
 import type { LiveRefresher } from './bridge'
 import type { Live } from './createLive'
@@ -18,7 +18,13 @@ export interface UseLiveRefreshOptions extends LiveRefresher {
 }
 
 export function useLiveRefresh(options: UseLiveRefreshOptions): () => void {
-  const stop = options.live.registerRefresher(options)
+  const stop = watch(
+    () => options.live.scopeHash,
+    (_scope, _previous, onCleanup) => {
+      onCleanup(options.live.registerRefresher(options))
+    },
+    { immediate: true },
+  )
   if (getCurrentScope()) onScopeDispose(stop)
   return stop
 }
