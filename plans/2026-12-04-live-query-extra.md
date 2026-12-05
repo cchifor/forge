@@ -2,7 +2,9 @@
 
 Base: 5b6b671f (`kartrainc/forge` main, PR #27).
 
-Date: 2026-12-04. Status: proposed with [ADR-016](../docs/architecture-decisions/ADR-016-a-live-query-extra-for-the-vue-template.md).
+Date: 2026-12-04. Status: accepted. The owner accepted
+[ADR-016](../docs/architecture-decisions/ADR-016-a-live-query-extra-for-the-vue-template.md) on 2026-12-05, with
+kartra-ai decisions 0071 and 0072.
 
 Requested scope: the client half of `kartrainc/kartra-ai`'s live updates (its decisions 0071 and 0072). The console
 must keep every screen and every request as it is. So every item here is opt-in, and three rules hold:

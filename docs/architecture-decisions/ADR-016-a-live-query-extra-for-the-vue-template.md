@@ -1,8 +1,9 @@
 # ADR-016: A live-query extra for the Vue template
 
-- Status: Proposed
+- Status: Accepted
 - Author: forge team
 - Date: 2026-12-04
+- Accepted: by the owner on 2026-12-05, with kartra-ai decisions 0071 and 0072
 - Scope: the `event_stream` extra's transport
   (`src/shared/composables/useEventStream.ts`, and the new
   `openEventStream.ts` and `eventStreamParser.ts` beside it), a new `live_query` extra
