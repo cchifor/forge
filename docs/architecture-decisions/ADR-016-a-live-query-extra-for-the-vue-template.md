@@ -4,7 +4,8 @@
 - Author: forge team
 - Date: 2026-12-04
 - Scope: the `event_stream` extra's transport
-  (`src/shared/composables/useEventStream.ts`), a new `live_query` extra
+  (`src/shared/composables/useEventStream.ts`, and the new
+  `openEventStream.ts` and `eventStreamParser.ts` beside it), a new `live_query` extra
   (`src/shared/live/`), `EXTRAS` and its validation in
   `forge/frontend_app.py`, `docs/guides/frontend-layouts.md`, and the
   generated-quality lane for Vue
@@ -40,7 +41,12 @@ channel, and its own docstring rules out a shared multi-tenant bus.
 ## Decision
 
 1. **`event_stream` gets a transport fit for an application-wide stream,
-   behind options whose defaults keep today's behaviour.**
+   behind options whose defaults keep today's behaviour.** The transport is
+   `openEventStream` (`openEventStream.ts`), its parser `eventStreamParser.ts`.
+   `useEventStream` runs on it only when an option asks for it (`reconnect`,
+   `visibleOnly`, `idleTimeoutMs`, a line or event bound, or `headers` as a
+   function); without one it keeps `@microsoft/fetch-event-source` unchanged,
+   so its defaults are today's by construction, not by imitation.
    - It uses `fetch` with an abort signal and parses the body incrementally
      with its own event-stream parser, which bounds line and frame sizes. No
      dependency is added.
@@ -92,8 +98,9 @@ channel, and its own docstring rules out a shared multi-tenant bus.
      - A consumer's hint-driven reads are at least 5 s apart (configurable).
        Hints within that spacing collapse into one read.
      - A consumer re-reads on `hello` and `gap` only when it opts in with
-       `reconcile: true`. A poller whose gate is closed is never taken for
-       a consumer that does not poll.
+       `reconcile: true`. Such a consumer also takes hints while it does not
+       poll, through its first enabled observer, in a visible tab. A poller
+       whose gate is closed is never taken for a consumer that does not poll.
      - Each consumer has a 250 ms trailing debounce (2 s maximum). A consumer
        already reading is marked dirty and re-reads after that read, never
        cancelled. Inactive queries are only marked stale.
@@ -138,8 +145,10 @@ channel, and its own docstring rules out a shared multi-tenant bus.
 - The protocol is versioned. A server is expected to send `hello` only after
   its subscription is live, and a keepalive comment within `heartbeat_s`.
 - The `event_stream` transport changes inside `crud-app` renders, which emit
-  every extra. Its defaults keep today's behaviour, and the change is listed
-  in the changelog.
+  every extra but `live_query`: an update adds `openEventStream.ts`,
+  `eventStreamParser.ts` and their tests, and changes `useEventStream.ts` and
+  its test. Its defaults keep today's behaviour, and the change is listed in
+  the changelog.
 - The generated-quality lane renders the Vue template with the extras on and
   off.
 - The pull request that carries this work is gated on a regeneration of

@@ -106,7 +106,8 @@ frontend:
   include_auth: true
   auth: { runtime: forge, session_dialog: builtin }   # runtime: forge | project
   extras: []                       # home, profile, settings, health, confirm, list_helpers,
-                                   # forms, capabilities, event_stream, layout_helpers, msw
+                                   # forms, capabilities, event_stream, layout_helpers, msw,
+                                   # live_query (needs event_stream; never in crud-app)
   routing:
     landing: orders                # the route `/` opens; required
     sign_in: builtin               # builtin, or a project route name
@@ -172,6 +173,8 @@ What forge writes, and who owns it:
 | `src/shared/layouts/HeaderSidebarShell.vue` | generated |
 | `src/shared/system/` (the built-in sign-in, not-found, auth-stuck and forbidden pages) | generated |
 | `src/shared/pages/` (the `home`, `profile` and `settings` extras) | generated |
+| `src/shared/composables/useEventStream.ts`, `openEventStream.ts`, `eventStreamParser.ts` (the `event_stream` extra) | generated |
+| `src/shared/live/` (the `live_query` extra) | generated |
 | `src/app/main.ts`, `src/app/App.vue`, `src/app/auth.ts`, `src/app/router/index.ts` | scaffold |
 | the tests beside those modules, `tests/integration/application.test.ts`, `tests/e2e/application.spec.ts` | scaffold |
 
@@ -222,6 +225,65 @@ activeLayouts: location.hostname.startsWith('staff.') ? ['staff'] : ['console'],
 
 Changing a menu or a route contract is a configuration change: edit the stack
 file and the recipe's `config.frontend`, then run `forge --update`.
+
+### Live queries: the `event_stream` and `live_query` extras
+
+`live_query` ([ADR-016](../architecture-decisions/ADR-016-a-live-query-extra-for-the-vue-template.md))
+lets a server's hints bring TanStack Query reads forward. It needs `event_stream`,
+whose transport it runs on, and `crud-app` never renders it. Both extras only add
+files: nothing generated imports them, and the project composes them.
+
+- **The transport** (`event_stream`). `useEventStream` keeps running on
+  `@microsoft/fetch-event-source` (three retries, 2, 5 and 10 s, then it stops)
+  unless an option asks for forge's own transport, `openEventStream`: unbounded
+  full-jitter reconnects (`reconnect`), `visibleOnly`, `idleTimeoutMs`, the line
+  and event bounds, or `headers` as a function called on every connect. That
+  transport checks the status and `Content-Type` before it parses anything,
+  honours `retry:`, `Retry-After` and `online`, and on a 401 or 403 backs off
+  without calling any session endpoint.
+- **The protocol**, version 1: SSE events whose `data` is JSON. `hello {v, topics,
+  heartbeat_s, rotate_in_s}` once the subscription is live, `hint {topic, ids?}`,
+  `status {topics}`, `gap {spread_ms}`, `bye {reason, retry_ms}`, and a keepalive
+  comment within `heartbeat_s`. Unknown events are ignored; a `hello` of another
+  version stops the stream, and the queries keep polling.
+- **The bridge.** A hint re-reads a query whose key starts with the scope, whose
+  `liveQuery` declaration lists the topic (and whose ids, if any, meet the hint's),
+  while one of its observers polls in a visible tab: through that observer, as its
+  next poll would. In a hidden tab, or without an enabled observer, the query is
+  only marked stale; a query that does not poll is left alone unless it declares
+  `reconcile: true`, which also re-reads it on `hello` and `gap`. A consumer's
+  hint-driven reads are debounced (250 ms, at most 2 s) and at least 5 s apart,
+  and a read in flight is never cancelled.
+
+```ts
+// Where the signed-in shell mounts (a layout wrapper's setup, for one):
+import { createLive } from '@/shared/live'
+
+createLive({
+  url: '/api/live/v1/stream',
+  queryClient: useQueryClient(),
+  scope: () => (tenant.value ? ['app', tenant.value] : []),  // the keys hints may reach
+  headers: () => ({ 'X-Tenant': tenant.value ?? '' }),       // called on every connect
+  enabled: () => signedIn.value && tenant.value !== null,     // a change reconnects
+})
+
+// In a query factory: the query keeps its polling, `meta` keeps its other keys.
+useQuery(liveQuery({ queryKey, queryFn, refetchInterval: 60_000, meta: { suppressToast: true } },
+  { topics: ['orders'] }))
+
+// A store that is not one query:
+useLiveRefresh({ topics: ['orders'], refresh: () => store.reload(), polling: () => store.watching })
+
+// In a test (Vitest): frames take the real path, without a network.
+import { installFakeLive } from '@/shared/live/testing'
+const live = installFakeLive()
+live.hello(['orders']); live.hint('orders', ['o-1'])
+```
+
+`useLiveStatus()` reports the stream's state and live topics, and `createLive`'s
+`onTelemetry` reports reconnects and reads by cause, for tests and telemetry; the
+generated application renders neither. The server half (authorization, tenancy,
+the source of the hints) is the project's: the protocol is the contract.
 
 ### The `header-sidebar` shell
 

@@ -5,6 +5,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased] — targeting 1.2.0
 
+### Vue: live queries — the `event_stream` transport and a `live_query` extra
+
+- `event_stream` gains forge's own transport, `openEventStream` (`src/shared/composables/openEventStream.ts`, with
+  its bounded event-stream parser in `eventStreamParser.ts`; no dependency added): `fetch` with an abort signal, a
+  status and `Content-Type` check before anything is parsed, an idle watchdog, unbounded full-jitter reconnects with a
+  cap (`retry:`, `Retry-After`, `online`), a visible-tab-only mode, and headers from a function called on each
+  connect. A 401 or 403 backs off and calls no session endpoint. `useEventStream` runs on it only when an option asks
+  for it (`reconnect`, `visibleOnly`, `idleTimeoutMs`, `maxLineLength`, `maxEventLength`, or `headers` as a
+  function); without them it keeps `@microsoft/fetch-event-source` and its 2, 5 and 10 s retries, unchanged
+  ([ADR-016](docs/architecture-decisions/ADR-016-a-live-query-extra-for-the-vue-template.md)).
+- New `live_query` extra (`app-shell`, needs `event_stream`): `src/shared/live/` with the version-1 protocol
+  (`hello`, `hint`, `status`, `gap`, `bye`), `createLive` (one stream per application, keyed by tenant scope),
+  `liveQuery(options, { topics, ids?, reconcile? })`, which merges `{ live }` into a query's `meta`, a bridge that
+  re-reads a matching query while it polls in a visible tab (debounced, at least 5 s apart, never cancelling a read),
+  `useLiveRefresh`, `useLiveStatus`, and `installFakeLive` for tests. Both extras only add files: nothing generated
+  imports them, and an `app-shell` render without them is unchanged.
+- **Changed, `crud-app`:** it renders every extra but `live_query`, so an update brings `openEventStream.ts`,
+  `eventStreamParser.ts` and their tests, and changes `useEventStream.ts` and its test; `useEventStream`'s defaults
+  are the same. The `extras` answer of a `crud-app` app is unchanged.
+- `scripts/check_generated_quality.py --extras` overrides the `app-shell` reference's extras; the generated-quality
+  workflow adds an `app-shell-live` lane with `event_stream` and `live_query`.
+
 ### Rust: building on Rust 1.100
 
 - A Rust service with `queue.backend=apalis` or `async.task_queue` moves to apalis 1.2 and apalis-redis 1.1:

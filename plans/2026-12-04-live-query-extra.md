@@ -15,10 +15,10 @@ must keep every screen and every request as it is. So every item here is opt-in,
 
 | Item | Change | Default |
 | --- | --- | --- |
-| F-01 | The `event_stream` transport in `useEventStream.ts`: `fetch` with an abort signal, its own event-stream parser with bounded line and frame sizes (in `src/shared/composables/`, no dependency), a status and `Content-Type` check, an idle watchdog, options for unbounded full-jitter reconnects with a cap (`retry:`, `Retry-After`, `online`), a visible-tab-only mode, and headers from a function. A 401 or 403 backs off and never calls the session refresh. | today's retry schedule, hidden-tab behaviour and fixed headers |
+| F-01 | The `event_stream` transport, `openEventStream.ts`, which `useEventStream.ts` runs on when an option asks for it: `fetch` with an abort signal, its own event-stream parser with bounded line and frame sizes (`eventStreamParser.ts`, in `src/shared/composables/`, no dependency), a status and `Content-Type` check, an idle watchdog, options for unbounded full-jitter reconnects with a cap (`retry:`, `Retry-After`, `online`), a visible-tab-only mode, and headers from a function. A 401 or 403 backs off and never calls the session refresh. | today's retry schedule, hidden-tab behaviour and fixed headers |
 | F-02 | The `live_query` extra: `src/shared/live/` with `protocol.ts` (the version-1 frames and their zod schemas), `createLive.ts`, `liveQuery.ts`, `useLiveRefresh.ts`, `useLiveStatus.ts`, `bridge.ts`, `testing.ts` (`installFakeLive`). `liveQuery` merges `{ live }` into the existing `meta` and declares no augmentation; the bridge reads `live` from the observers' options, which an imperative `fetchQuery` cannot replace. Re-reads on `hello` and `gap` happen only for consumers that opt in with `reconcile: true`. A query counts as polling when one of its observers polls and the tab is visible. A consumer's hint-driven reads are at least 5 s apart. | off; `app-shell` only, by `extras` |
 | F-03 | `forge/frontend_app.py`: `live_query` in `EXTRAS`; validation refuses `live_query` without `event_stream`; `crud-app`'s implicit set excludes `live_query`. `package.json.jinja` is unchanged. | — |
-| F-04 | `docs/guides/frontend-layouts.md` (the extras list and a composition example), and `UPGRADING.md` and `CHANGELOG.md` at release | — |
+| F-04 | `docs/guides/frontend-layouts.md` (the extras list and a composition example) and a `CHANGELOG.md` entry under Unreleased; `UPGRADING.md` lists breaking changes, and nothing here breaks | — |
 
 ## Tests
 
@@ -45,6 +45,8 @@ must keep every screen and every request as it is. So every item here is opt-in,
     - `hello` and `gap` for queries that do not poll;
     - an unknown `v` and unknown events;
   - a Playwright test against a fixture SSE endpoint served by the test harness.
+- **The lane** takes `--extras` for the `app-shell` reference; the workflow's `app-shell-live` lane renders it with
+  `event_stream` and `live_query`.
 - **Coverage** above 80 % on the rendered application, as the lane requires.
 
 ## Gate
