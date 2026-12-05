@@ -1,0 +1,418 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import {
+  openEventStream,
+  parseRetryAfter,
+  type EventStreamError,
+  type EventStreamHandle,
+  type EventStreamState,
+  type OpenEventStreamOptions,
+} from '@/shared/composables/openEventStream'
+import type { EventStreamMessage } from '@/shared/composables/eventStreamParser'
+
+const encoder = new TextEncoder()
+
+/** A response whose body the test writes to, chunk by chunk. */
+function stream(init: { status?: number; headers?: Record<string, string> } = {}) {
+  let controller!: ReadableStreamDefaultController<Uint8Array>
+  const body = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c
+    },
+  })
+  const response = new Response(body, {
+    status: init.status ?? 200,
+    headers: init.headers ?? { 'Content-Type': 'text/event-stream; charset=utf-8' },
+  })
+  return {
+    response,
+    push: (chunk: string | Uint8Array) =>
+      controller.enqueue(typeof chunk === 'string' ? encoder.encode(chunk) : chunk),
+    end: () => controller.close(),
+    fail: (error: unknown) => controller.error(error),
+  }
+}
+
+const reply = (status: number, headers: Record<string, string> = {}, body = 'no') =>
+  new Response(body, { status, headers })
+
+let fetchMock: ReturnType<typeof vi.fn>
+let handle: EventStreamHandle | undefined
+
+function open(options: Partial<OpenEventStreamOptions> = {}) {
+  const messages: EventStreamMessage[] = []
+  const states: EventStreamState[] = []
+  const errors: EventStreamError[] = []
+  handle = openEventStream({
+    url: '/stream',
+    onMessage: (m) => messages.push(m),
+    onStateChange: (s) => states.push(s),
+    onError: (e) => errors.push(e),
+    ...options,
+  })
+  return { handle, messages, states, errors }
+}
+
+const settle = () => vi.advanceTimersByTimeAsync(0)
+
+function setVisibility(state: 'visible' | 'hidden') {
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: state })
+  document.dispatchEvent(new Event('visibilitychange'))
+}
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  fetchMock = vi.fn()
+  vi.stubGlobal('fetch', fetchMock)
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+})
+
+afterEach(() => {
+  handle?.close()
+  handle = undefined
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+})
+
+describe('openEventStream', () => {
+  it('opens with fetch, an abort signal and the stream headers, and delivers events', async () => {
+    const s = stream()
+    fetchMock.mockResolvedValueOnce(s.response)
+    const { messages, states } = open({ headers: { 'X-Tenant': 't1' }, initialLastEventId: '41' })
+    await settle()
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(url).toBe('/stream')
+    expect(init.credentials).toBe('same-origin')
+    expect(init.signal).toBeInstanceOf(AbortSignal)
+    expect(init.headers).toEqual({ 'X-Tenant': 't1', Accept: 'text/event-stream', 'Last-Event-ID': '41' })
+    // Callbacks report changes: the stream starts out connecting.
+    expect(states).toEqual(['open'])
+    s.push('id: 42\nevent: hint\ndata: {"topic":"a"}\n\n')
+    await settle()
+    expect(messages).toEqual([{ id: '42', event: 'hint', data: '{"topic":"a"}' }])
+    expect(handle!.lastEventId).toBe('42')
+  })
+
+  it('calls a headers function on every connect, and sends the last id received', async () => {
+    const first = stream()
+    fetchMock.mockResolvedValueOnce(first.response).mockResolvedValueOnce(stream().response)
+    let tenant = 'a'
+    open({ headers: async () => ({ 'X-Tenant': tenant, accept: 'text/event-stream' }) })
+    await settle()
+    first.push('id: 9\ndata: x\n\n')
+    await settle()
+    tenant = 'b'
+    handle!.reconnect()
+    await settle()
+    expect(fetchMock.mock.calls[0]![1].headers).toEqual({ 'X-Tenant': 'a', accept: 'text/event-stream' })
+    expect(fetchMock.mock.calls[1]![1].headers).toEqual({
+      'X-Tenant': 'b',
+      accept: 'text/event-stream',
+      'Last-Event-ID': '9',
+    })
+  })
+
+  it('counts neither an error status, another content type nor a missing body as a stream', async () => {
+    fetchMock
+      .mockResolvedValueOnce(reply(500))
+      .mockResolvedValueOnce(reply(200, { 'Content-Type': 'text/html' }, '<html>sign in</html>'))
+      .mockResolvedValueOnce(new Response(null, { status: 204, headers: { 'Content-Type': 'text/event-stream' } }))
+    const { errors, messages, states } = open({ reconnect: { schedule: [10, 10] } })
+    await vi.advanceTimersByTimeAsync(50)
+    expect(errors.map((e) => [e.kind, e.status])).toEqual([
+      ['http', 500],
+      ['content-type', 200],
+      ['content-type', 204],
+    ])
+    expect(messages).toEqual([])
+    expect(states).not.toContain('open')
+    expect(states.at(-1)).toBe('error')
+  })
+
+  it('backs off on 401 and 403 and never calls a session endpoint', async () => {
+    fetchMock.mockResolvedValue(reply(401))
+    fetchMock.mockResolvedValueOnce(reply(403))
+    const { errors } = open({ reconnect: { baseMs: 1000, capMs: 8000 } })
+    vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(errors[0]).toEqual({ kind: 'unauthorized', status: 403 })
+    expect(errors.slice(1).every((e) => e.kind === 'unauthorized' && e.status === 401)).toBe(true)
+    // Only the stream's own address, never /auth/userinfo or any refresh.
+    expect(new Set(fetchMock.mock.calls.map(([url]) => url))).toEqual(new Set(['/stream']))
+    // Backed off: far fewer attempts than one a second.
+    expect(fetchMock.mock.calls.length).toBeLessThan(20)
+  })
+
+  it('takes the schedule in turn, resets it when a stream opens, and stops after its last delay', async () => {
+    const s = stream()
+    fetchMock
+      .mockRejectedValueOnce(new TypeError('offline'))
+      .mockResolvedValueOnce(s.response)
+      .mockRejectedValue(new TypeError('offline'))
+    const { states, errors } = open()
+    await settle()
+    expect(errors[0]!.kind).toBe('network')
+    expect(states.at(-1)).toBe('waiting')
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(states.at(-1)).toBe('open')
+    s.fail(new TypeError('reset'))
+    await settle()
+    // The schedule restarted at its first delay: 2 s, then 5 s, then 10 s, then stop.
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(fetchMock).toHaveBeenCalledTimes(5)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(fetchMock).toHaveBeenCalledTimes(5)
+    expect(states.at(-1)).toBe('error')
+  })
+
+  it('reconnects without a budget, with full jitter under a cap', async () => {
+    fetchMock.mockRejectedValue(new TypeError('offline'))
+    const delays: number[] = []
+    const realSetTimeout = globalThis.setTimeout
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+      delays.push(ms ?? 0)
+      return realSetTimeout(fn, ms)
+    }) as typeof setTimeout)
+    vi.spyOn(Math, 'random').mockReturnValue(1)
+    open({ reconnect: { baseMs: 1000, capMs: 8000 } })
+    await vi.advanceTimersByTimeAsync(200_000)
+    expect(delays.slice(0, 6)).toEqual([1000, 2000, 4000, 8000, 8000, 8000])
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(20)
+  })
+
+  it('resets the backoff only after a stream stayed open resetAfterMs', async () => {
+    const short = stream()
+    const long = stream()
+    fetchMock
+      .mockRejectedValueOnce(new TypeError('x'))
+      .mockRejectedValueOnce(new TypeError('x'))
+      .mockResolvedValueOnce(short.response)
+      .mockResolvedValueOnce(long.response)
+      .mockRejectedValue(new TypeError('x'))
+    vi.spyOn(Math, 'random').mockReturnValue(1)
+    const { states } = open({ reconnect: { baseMs: 100, capMs: 100_000, resetAfterMs: 5000 } })
+    await vi.advanceTimersByTimeAsync(100 + 200)
+    expect(states.at(-1)).toBe('open')
+    short.fail(new TypeError('drop'))
+    await settle()
+    // Third failure in a row: up to 400 ms.
+    await vi.advanceTimersByTimeAsync(399)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    await vi.advanceTimersByTimeAsync(5000)
+    long.fail(new TypeError('drop'))
+    await settle()
+    // Healthy for 5 s: back to the first delay.
+    await vi.advanceTimersByTimeAsync(100)
+    expect(fetchMock).toHaveBeenCalledTimes(5)
+  })
+
+  it('reconnects a stream the server ended after its retry field', async () => {
+    const s = stream()
+    fetchMock.mockResolvedValueOnce(s.response).mockResolvedValueOnce(stream().response)
+    const { errors } = open({ reconnect: { baseMs: 1000, capMs: 30_000 } })
+    await settle()
+    s.push('retry: 7000\n\n')
+    s.end()
+    await settle()
+    expect(errors.map((e) => e.kind)).toEqual(['ended'])
+    await vi.advanceTimersByTimeAsync(6999)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('waits at least a Retry-After', async () => {
+    fetchMock.mockResolvedValueOnce(reply(503, { 'Retry-After': '20' })).mockResolvedValueOnce(stream().response)
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    open({ reconnect: { baseMs: 1000, capMs: 30_000 } })
+    await vi.advanceTimersByTimeAsync(19_999)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('reads Retry-After as seconds or a date, bounded', () => {
+    const now = Date.parse('2026-01-01T00:00:00Z')
+    expect(parseRetryAfter('3', now)).toBe(3000)
+    expect(parseRetryAfter('Thu, 01 Jan 2026 00:00:30 GMT', now)).toBe(30_000)
+    expect(parseRetryAfter('Wed, 31 Dec 2025 00:00:00 GMT', now)).toBe(0)
+    expect(parseRetryAfter('99999', now)).toBe(600_000)
+    expect(parseRetryAfter('soon', now)).toBeUndefined()
+    expect(parseRetryAfter(null, now)).toBeUndefined()
+  })
+
+  it('reconnects soon after going back online', async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError('offline')).mockResolvedValueOnce(stream().response)
+    vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    const { states } = open({ reconnect: { baseMs: 20_000, capMs: 30_000, onlineJitterMs: 3000 } })
+    await settle()
+    expect(states.at(-1)).toBe('waiting')
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(states.at(-1)).toBe('open')
+  })
+
+  it('closes a silent stream after the idle timeout; a keepalive comment counts as activity', async () => {
+    const s = stream()
+    fetchMock.mockResolvedValueOnce(s.response).mockResolvedValueOnce(stream().response)
+    const { errors } = open({ idleTimeoutMs: 1000, reconnect: { schedule: [0] } })
+    await settle()
+    await vi.advanceTimersByTimeAsync(900)
+    s.push(': keepalive\n')
+    await vi.advanceTimersByTimeAsync(900)
+    expect(errors).toEqual([])
+    await vi.advanceTimersByTimeAsync(100)
+    expect(errors.map((e) => e.kind)).toEqual(['idle'])
+    // A zero delay set while timers run counts as 1 ms under fake timers.
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('takes a new idle timeout while open', async () => {
+    const s = stream()
+    fetchMock.mockResolvedValueOnce(s.response)
+    const { errors } = open({ reconnect: { schedule: [] } })
+    await settle()
+    handle!.setIdleTimeout(500)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(errors.map((e) => e.kind)).toEqual(['idle'])
+  })
+
+  it('fails a stream on an oversized line and reconnects', async () => {
+    const s = stream()
+    fetchMock.mockResolvedValueOnce(s.response).mockResolvedValueOnce(stream().response)
+    const { errors, messages } = open({ maxLineLength: 64, reconnect: { schedule: [5] } })
+    await settle()
+    s.push('data: ' + 'x'.repeat(100))
+    await settle()
+    expect(errors.map((e) => e.kind)).toEqual(['limit'])
+    expect(messages).toEqual([])
+    await vi.advanceTimersByTimeAsync(5)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('treats a failed headers function as a failure', async () => {
+    const { errors } = open({
+      headers: () => {
+        throw new Error('no tenant')
+      },
+      reconnect: { schedule: [] },
+    })
+    await settle()
+    expect(errors.map((e) => e.kind)).toEqual(['headers'])
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(handle!.state).toBe('error')
+  })
+
+  it('aborts the request and stops on close', async () => {
+    const s = stream()
+    fetchMock.mockResolvedValueOnce(s.response)
+    const { messages, states } = open()
+    await settle()
+    const signal: AbortSignal = fetchMock.mock.calls[0]![1].signal
+    handle!.close()
+    expect(signal.aborted).toBe(true)
+    expect(states.at(-1)).toBe('closed')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(messages).toEqual([])
+    handle!.reconnect()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('drops a late response of an aborted attempt', async () => {
+    let resolveFirst!: (r: Response) => void
+    fetchMock
+      .mockImplementationOnce(() => new Promise<Response>((r) => (resolveFirst = r)))
+      .mockResolvedValueOnce(stream().response)
+    const late = stream()
+    const { messages } = open()
+    await settle()
+    handle!.reconnect()
+    await settle()
+    resolveFirst(late.response)
+    late.push('data: stale\n\n')
+    await settle()
+    expect(messages).toEqual([])
+  })
+
+  it('reconnects after a delay on request', async () => {
+    fetchMock.mockResolvedValueOnce(stream().response).mockResolvedValueOnce(stream().response)
+    const { states } = open()
+    await settle()
+    handle!.reconnect(3000)
+    expect(states.at(-1)).toBe('waiting')
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the stream open in a hidden tab unless asked otherwise', async () => {
+    fetchMock.mockResolvedValueOnce(stream().response)
+    const { states } = open()
+    await settle()
+    setVisibility('hidden')
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(states.at(-1)).toBe('open')
+  })
+
+  it('closes after the tab stays hidden, and reopens when it is visible', async () => {
+    fetchMock.mockResolvedValueOnce(stream().response).mockResolvedValueOnce(stream().response)
+    const { states } = open({ visibleOnly: { hiddenDelayMs: 1000 } })
+    await settle()
+    const first: AbortSignal = fetchMock.mock.calls[0]![1].signal
+    setVisibility('hidden')
+    await vi.advanceTimersByTimeAsync(500)
+    setVisibility('visible')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(states.at(-1)).toBe('open')
+    setVisibility('hidden')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(first.aborted).toBe(true)
+    expect(states.at(-1)).toBe('paused')
+    // A reconnect request waits for the tab.
+    handle!.reconnect()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    setVisibility('visible')
+    await settle()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(states.at(-1)).toBe('open')
+  })
+
+  it('opened in a hidden tab, waits for it to be visible', async () => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+    fetchMock.mockResolvedValueOnce(stream().response)
+    const { states } = open({ visibleOnly: true })
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(states).toEqual(['paused'])
+    setVisibility('visible')
+    await settle()
+    expect(states.at(-1)).toBe('open')
+  })
+
+  it('keeps delivering when onMessage throws', async () => {
+    const s = stream()
+    fetchMock.mockResolvedValueOnce(s.response)
+    const seen: string[] = []
+    open({
+      onMessage: (m) => {
+        seen.push(m.data)
+        throw new Error('consumer bug')
+      },
+    })
+    await settle()
+    s.push('data: 1\n\ndata: 2\n\n')
+    await settle()
+    expect(seen).toEqual(['1', '2'])
+  })
+})

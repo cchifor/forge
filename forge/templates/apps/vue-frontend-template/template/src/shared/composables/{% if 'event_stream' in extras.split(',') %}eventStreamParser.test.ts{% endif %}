@@ -1,0 +1,107 @@
+import { describe, expect, it } from 'vitest'
+
+import {
+  createEventStreamParser,
+  EventStreamLimitError,
+  type EventStreamMessage,
+} from '@/shared/composables/eventStreamParser'
+
+const bytes = (text: string) => new TextEncoder().encode(text)
+
+function collect(options: Partial<Parameters<typeof createEventStreamParser>[0]> = {}) {
+  const messages: EventStreamMessage[] = []
+  const retries: number[] = []
+  const parser = createEventStreamParser({
+    onMessage: (m) => messages.push(m),
+    onRetry: (ms) => retries.push(ms),
+    ...options,
+  })
+  return { parser, messages, retries }
+}
+
+describe('createEventStreamParser', () => {
+  it('dispatches an event on its empty line, with its type, id and data', () => {
+    const { parser, messages } = collect()
+    parser.push(bytes('event: hint\nid: 7\ndata: {"topic":"a"}\n\n'))
+    expect(messages).toEqual([{ id: '7', event: 'hint', data: '{"topic":"a"}' }])
+    expect(parser.lastEventId).toBe('7')
+  })
+
+  it('joins data lines, keeps the last id across events, and names no type by default', () => {
+    const { parser, messages } = collect({ initialLastEventId: 'start' })
+    parser.push(bytes('data: one\ndata: two\n\ndata:three\n\n'))
+    expect(messages).toEqual([
+      { id: 'start', event: '', data: 'one\ntwo' },
+      { id: 'start', event: '', data: 'three' },
+    ])
+  })
+
+  it('reassembles events and UTF-8 characters split across chunks', () => {
+    const { parser, messages } = collect()
+    const whole = bytes('event: hint\ndata: {"topic":"café ✓"}\n\n')
+    // Split inside the event name, inside "é" (two bytes) and inside "✓" (three bytes).
+    const cuts = [3, whole.indexOf(0xc3) + 1, whole.indexOf(0xe2) + 2, whole.length]
+    let from = 0
+    for (const cut of cuts) {
+      parser.push(whole.slice(from, cut))
+      from = cut
+    }
+    expect(messages).toEqual([{ id: '', event: 'hint', data: '{"topic":"café ✓"}' }])
+  })
+
+  it('accepts CRLF, CR and LF endings, counting a CRLF split across chunks once', () => {
+    const { parser, messages } = collect()
+    parser.push(bytes('data: a\r'))
+    parser.push(bytes('\n\r\ndata: b\r\rdata: c\n\n'))
+    expect(messages.map((m) => m.data)).toEqual(['a', 'b', 'c'])
+  })
+
+  it('drops a leading byte-order mark, comments, unknown fields and events without data', () => {
+    const { parser, messages } = collect()
+    parser.push(new Uint8Array([0xef, 0xbb, 0xbf]))
+    parser.push(bytes(': keepalive\n\nevent: hello\n\nfoo: bar\nnocolon\ndata\n\n'))
+    // `data` with no colon is a data line with an empty value.
+    expect(messages).toEqual([{ id: '', event: '', data: '' }])
+  })
+
+  it('takes a numeric retry, reports it, and ignores any other', () => {
+    const { parser, messages, retries } = collect()
+    parser.push(bytes('retry: 1500\ndata: x\n\nretry: soon\ndata: y\n\n'))
+    expect(retries).toEqual([1500])
+    expect(messages[0]!.retry).toBe(1500)
+    expect(messages[1]!.retry).toBeUndefined()
+  })
+
+  it('ignores an id holding NULL', () => {
+    const { parser } = collect()
+    parser.push(bytes('id: a\0b\ndata: x\n\n'))
+    expect(parser.lastEventId).toBe('')
+  })
+
+  it('discards an event the stream ends in the middle of', () => {
+    const { parser, messages } = collect()
+    parser.push(bytes('data: partial\n'))
+    parser.end()
+    parser.push(bytes('\n'))
+    expect(messages).toEqual([])
+  })
+
+  it('refuses a line longer than its bound, even before the line ends', () => {
+    const { parser } = collect({ maxLineLength: 16 })
+    expect(() => parser.push(bytes('data: ' + 'x'.repeat(32)))).toThrow(EventStreamLimitError)
+    const other = collect({ maxLineLength: 16 }).parser
+    expect(() => other.push(bytes('data: ' + 'x'.repeat(32) + '\n'))).toThrow(/line of 38/)
+  })
+
+  it('refuses an event longer than its bound', () => {
+    const { parser } = collect({ maxEventLength: 10 })
+    let error: unknown
+    try {
+      parser.push(bytes('data: 123456\ndata: 789012\n\n'))
+    } catch (err) {
+      error = err
+    }
+    expect(error).toBeInstanceOf(EventStreamLimitError)
+    expect((error as EventStreamLimitError).limit).toBe('event')
+  })
+})

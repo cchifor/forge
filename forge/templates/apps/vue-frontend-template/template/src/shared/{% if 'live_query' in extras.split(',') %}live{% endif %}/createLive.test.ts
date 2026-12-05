@@ -1,0 +1,250 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { focusManager, QueryClient, QueryObserver, type QueryObserverOptions } from '@tanstack/vue-query'
+import { effectScope, nextTick, ref } from 'vue'
+
+import { createLive, setLiveSourceFactory, type Live, type LiveSourceOptions, type LiveTelemetryEvent } from './createLive'
+import { liveQuery, useLiveRefresh, useLiveStatus } from './index'
+import { installFakeLive, type FakeLive } from './testing'
+
+let client: QueryClient
+let fake: FakeLive
+let live: Live | undefined
+let telemetry: LiveTelemetryEvent[]
+const vendor = ref<string | null>('a')
+const enabled = ref(true)
+
+function start(extra: Partial<Parameters<typeof createLive>[0]> = {}) {
+  live = createLive({
+    url: '/api/live/v1/stream',
+    queryClient: client,
+    scope: () => (vendor.value ? ['app', vendor.value] : []),
+    headers: () => ({ 'X-Tenant': vendor.value ?? '' }),
+    enabled: () => enabled.value,
+    onTelemetry: (event) => telemetry.push(event),
+    ...extra,
+  })
+  return live
+}
+
+function poll(key: unknown[], topics: string[]) {
+  const queryFn = vi.fn(async () => 'data')
+  const observer = new QueryObserver(
+    client,
+    liveQuery({ queryKey: key, queryFn, refetchInterval: 600_000 } as QueryObserverOptions, { topics }),
+  )
+  const unsubscribe = observer.subscribe(() => {})
+  return { queryFn, unsubscribe }
+}
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } })
+  telemetry = []
+  vendor.value = 'a'
+  enabled.value = true
+  focusManager.setFocused(true)
+  fake = installFakeLive()
+})
+
+afterEach(() => {
+  live?.stop()
+  live = undefined
+  fake.uninstall()
+  client.clear()
+  focusManager.setFocused(undefined)
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+describe('createLive', () => {
+  it('connects with the headers, goes live on hello, and sets the idle timeout from its heartbeat', async () => {
+    const { status } = start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fake.connected).toBe(true)
+    expect(fake.headers).toEqual({ 'X-Tenant': 'a' })
+    expect(status.value.state).toBe('connecting')
+    fake.hello(['orders'], { heartbeat_s: 20 })
+    expect(status.value).toEqual({ state: 'live', topics: ['orders'] })
+    expect(fake.idleTimeoutMs).toBe(40_000)
+    fake.status([])
+    expect(status.value).toEqual({ state: 'live', topics: [] })
+    expect(useLiveStatus().value).toBe(status.value)
+  })
+
+  it('reads a polling query on a hint of the current scope', async () => {
+    const { queryFn } = poll(['app', 'a', 'orders'], ['orders'])
+    const other = poll(['app', 'b', 'orders'], ['orders'])
+    start()
+    await vi.advanceTimersByTimeAsync(0)
+    fake.hint('orders')
+    await vi.advanceTimersByTimeAsync(250)
+    expect(queryFn).toHaveBeenCalledTimes(2)
+    expect(other.queryFn).toHaveBeenCalledTimes(1)
+    expect(telemetry).toContainEqual({ kind: 'read', cause: 'hint' })
+  })
+
+  it('opens no stream while disabled, and opens one when enabled', async () => {
+    enabled.value = false
+    const { status } = start()
+    expect(fake.connected).toBe(false)
+    expect(status.value.state).toBe('off')
+    expect(() => fake.hint('orders')).toThrow(/no stream is connected/)
+    enabled.value = true
+    await nextTick()
+    expect(fake.connected).toBe(true)
+    enabled.value = false
+    await nextTick()
+    expect(fake.connected).toBe(false)
+    expect(status.value.state).toBe('off')
+  })
+
+  it('reconnects on a scope switch and drops every frame of an earlier stream', async () => {
+    const streams: LiveSourceOptions[] = []
+    setLiveSourceFactory((options) => {
+      streams.push(options)
+      return { close() {}, reconnect() {}, setIdleTimeout() {} }
+    })
+    const a = poll(['app', 'a', 'orders'], ['orders'])
+    const b = poll(['app', 'b', 'orders'], ['orders'])
+    start()
+    vendor.value = 'b'
+    await nextTick()
+    vendor.value = 'a'
+    await nextTick()
+    expect(streams).toHaveLength(3)
+    const hint = { id: '', event: 'hint', data: '{"topic":"orders"}' }
+    // A late frame of the first stream (A) and of the second (B): both dropped.
+    streams[0]!.onMessage(hint)
+    streams[1]!.onMessage(hint)
+    streams[0]!.onStateChange('waiting')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(a.queryFn).toHaveBeenCalledTimes(1)
+    expect(b.queryFn).toHaveBeenCalledTimes(1)
+    expect(live!.status.value.state).toBe('connecting')
+    streams[2]!.onMessage(hint)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(a.queryFn).toHaveBeenCalledTimes(2)
+  })
+
+  it('drops a pending read when the scope switches', async () => {
+    const { queryFn } = poll(['app', 'a', 'orders'], ['orders'])
+    start()
+    fake.hint('orders')
+    vendor.value = 'b'
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(queryFn).toHaveBeenCalledTimes(1)
+  })
+
+  it('stops on a hello of another version, until the scope changes', async () => {
+    const { status } = start()
+    fake.hello([], { v: 2 })
+    expect(status.value.state).toBe('stopped')
+    expect(fake.connected).toBe(false)
+    vendor.value = 'b'
+    await nextTick()
+    expect(fake.connected).toBe(true)
+    expect(fake.connects).toBe(2)
+  })
+
+  it('reconnects on bye, and reports the cause', () => {
+    const { status } = start()
+    fake.hello(['orders'])
+    fake.bye('rotate', 1000)
+    expect(fake.connects).toBe(2)
+    expect(telemetry).toContainEqual({ kind: 'reconnect', cause: 'bye' })
+    expect(status.value.state).toBe('connecting')
+  })
+
+  it('reconciles on gap, and ignores unknown events and invalid frames', async () => {
+    const queryFn = vi.fn(async () => 'data')
+    const observer = new QueryObserver(
+      client,
+      liveQuery({ queryKey: ['app', 'a', 'r'], queryFn } as QueryObserverOptions, { topics: ['t'], reconcile: true }),
+    )
+    const unsubscribe = observer.subscribe(() => {})
+    start()
+    await vi.advanceTimersByTimeAsync(0)
+    fake.send('mystery', '{}')
+    fake.send('hint', '{"nope":1}')
+    expect(telemetry.filter((e) => e.kind === 'ignored')).toEqual([
+      { kind: 'ignored', event: 'mystery' },
+      { kind: 'ignored', event: 'hint' },
+    ])
+    fake.gap(0)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(queryFn).toHaveBeenCalledTimes(2)
+    expect(telemetry).toContainEqual({ kind: 'read', cause: 'gap' })
+    unsubscribe()
+  })
+
+  it('refreshes a store registered with useLiveRefresh until its scope stops', async () => {
+    const refresh = vi.fn()
+    const scope = effectScope()
+    scope.run(() => useLiveRefresh({ topics: ['orders'], refresh }))
+    start()
+    fake.hint('orders')
+    await vi.advanceTimersByTimeAsync(250)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    scope.stop()
+    fake.hint('orders')
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    const stop = useLiveRefresh({ topics: ['orders'], refresh })
+    fake.hint('orders')
+    await vi.advanceTimersByTimeAsync(250)
+    expect(refresh).toHaveBeenCalledTimes(2)
+    stop()
+  })
+
+  it('stops with the effect scope it was created in, and once', () => {
+    const scope = effectScope()
+    scope.run(() => start())
+    expect(fake.connected).toBe(true)
+    scope.stop()
+    expect(fake.connected).toBe(false)
+    expect(useLiveStatus().value.state).toBe('off')
+    live!.stop()
+    expect(telemetry.filter((e) => e.kind === 'state' && e.state === 'off')).toHaveLength(1)
+  })
+
+  it('maps the transport’s states, and reports its failures', () => {
+    const streams: LiveSourceOptions[] = []
+    setLiveSourceFactory((options) => {
+      streams.push(options)
+      return { close() {}, reconnect() {}, setIdleTimeout() {} }
+    })
+    const { status } = start({ hiddenDelayMs: 5000 })
+    expect(streams[0]!.hiddenDelayMs).toBe(5000)
+    expect(streams[0]!.idleTimeoutMs).toBe(30_000)
+    expect(streams[0]!.reconnect).toEqual({ baseMs: 1000, capMs: 30_000, resetAfterMs: 60_000, onlineJitterMs: 3000 })
+    streams[0]!.onError({ kind: 'unauthorized', status: 401 })
+    streams[0]!.onStateChange('waiting')
+    expect(status.value.state).toBe('reconnecting')
+    streams[0]!.onStateChange('paused')
+    expect(status.value.state).toBe('paused')
+    streams[0]!.onStateChange('error')
+    expect(status.value.state).toBe('stopped')
+    streams[0]!.onStateChange('closed')
+    expect(status.value.state).toBe('stopped')
+    expect(telemetry).toContainEqual({ kind: 'reconnect', cause: 'unauthorized' })
+  })
+
+  it('runs on the event_stream transport without a fake', async () => {
+    fake.uninstall()
+    const encoder = new TextEncoder()
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('event: hello\ndata: {"v":1,"topics":["orders"],"heartbeat_s":15,"rotate_in_s":240}\n\n'))
+      },
+    })
+    const fetchMock = vi.fn().mockResolvedValue(new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    const { status } = start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/live/v1/stream')
+    expect(fetchMock.mock.calls[0]![1].headers).toMatchObject({ 'X-Tenant': 'a', Accept: 'text/event-stream' })
+    expect(status.value).toEqual({ state: 'live', topics: ['orders'] })
+  })
+})
