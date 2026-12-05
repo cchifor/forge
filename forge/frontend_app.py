@@ -104,9 +104,15 @@ EXTRAS: tuple[str, ...] = (
     "event_stream",
     "layout_helpers",
     "msw",
+    "live_query",
 )
 #: Extras whose code imports forge's ``useAuth``.
 _NEEDS_FORGE_AUTH = frozenset({"capabilities"})
+#: Extras whose code imports another extra's, as ``{extra: the extra it needs}`` (ADR-016).
+_NEEDS_EXTRA: dict[str, str] = {"live_query": "event_stream"}
+#: Extras an app renders only when it names them: ``crud-app``, which renders every
+#: other extra, leaves these out, so its output does not change when one is added.
+OPT_IN_EXTRAS = frozenset({"live_query"})
 #: Extras that are pages, registered by the router factory under the first layout.
 PAGE_EXTRAS: tuple[str, ...] = ("home", "profile", "settings")
 
@@ -406,6 +412,9 @@ def _check_extras(fc: FrontendConfig) -> None:
         raise ValueError(f"Unknown extras {unknown}; choose from {', '.join(EXTRAS)}.")
     if len(set(extras)) != len(extras):
         raise ValueError("extras names an entry twice.")
+    for extra, needed in _NEEDS_EXTRA.items():
+        if extra in extras and needed not in extras:
+            raise ValueError(f"extras '{extra}' builds on '{needed}'; add '{needed}' to extras.")
     if auth_runtime(fc) != "forge":
         needing = sorted(_NEEDS_FORGE_AUTH & set(extras))
         if needing:
@@ -448,9 +457,9 @@ def withheld_fragments(fc: FrontendConfig) -> frozenset[str]:
 
 
 def resolved_extras(fc: FrontendConfig) -> tuple[str, ...]:
-    """The extras an app renders: all of them for ``crud-app``."""
+    """The extras an app renders: for ``crud-app``, every one but the opt-in extras."""
     if not is_app_shell(fc):
-        return EXTRAS
+        return tuple(e for e in EXTRAS if e not in OPT_IN_EXTRAS)
     return tuple(e for e in EXTRAS if e in (fc.extras or []))
 
 
