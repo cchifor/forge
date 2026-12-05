@@ -14,8 +14,10 @@
  *   background too. A polling query is read again, through that observer: the
  *   same options and the same request as its next poll.
  * - A query that would poll but whose tab is hidden is only marked stale.
- * - A query that does not poll (no interval, or its gate is closed) is left
- *   alone, unless it declared `reconcile: true`.
+ * - Only a query with no interval configured may reconcile without polling.
+ *   A configured interval whose gate is closed never permits a read.
+ * - On return to a visible tab, non-polling reconcilers make up skipped reads;
+ *   polling consumers wait for their next poll.
  * - A query with no enabled observer is only marked stale.
  *
  * **When.** Each consumer has a trailing debounce (250 ms, at most 2 s after
@@ -30,6 +32,7 @@
  */
 import {
   focusManager,
+  hashKey,
   partialMatchKey,
   type Query,
   type QueryClient,
@@ -53,18 +56,6 @@ export interface LiveRefresher {
   polling?: () => boolean
 }
 
-const refreshers = new Map<number, LiveRefresher>()
-let nextRefresher = 0
-
-/** Register a store with whichever live source runs; returns its removal. */
-export function registerRefresher(refresher: LiveRefresher): () => void {
-  const id = nextRefresher++
-  refreshers.set(id, refresher)
-  return () => {
-    refreshers.delete(id)
-  }
-}
-
 export interface BridgeOptions {
   queryClient: QueryClient
   /** The query-key prefix of the current tenant, or `[]`. */
@@ -80,6 +71,8 @@ export interface BridgeOptions {
 }
 
 export interface Bridge {
+  /** Bind a store to this instance and its current scope, until removed. */
+  registerRefresher(refresher: LiveRefresher): () => void
   hint(topic: string, ids?: readonly string[]): void
   /** `hello` (no spread) or `gap` (reads spread over `spreadMs`): reconciling consumers only. */
   reconcile(cause: 'hello' | 'gap', spreadMs?: number): void
@@ -90,6 +83,8 @@ export interface Bridge {
 
 interface Slot {
   timer: ReturnType<typeof setTimeout> | null
+  dueAt: number
+  resume: boolean
   firstAt: number | null
   lastReadAt: number
   dirty: boolean
@@ -132,7 +127,10 @@ function judge(query: Query, reconcile: boolean): { mode: Mode; observer?: Query
   if (background) return { mode: 'read', observer: background }
   const visible = focusManager.isFocused()
   if (pollers.length > 0) return visible ? { mode: 'read', observer: pollers[0] } : { mode: 'stale' }
-  if (reconcile) return visible ? { mode: 'read', observer: observers[0] } : { mode: 'stale' }
+  // A configured interval whose gate is closed holds the query for every observer:
+  // reconciliation reads only a query none of whose observers configures one.
+  const gated = observers.some((o) => o.options.refetchInterval !== undefined)
+  if (reconcile && !gated) return visible ? { mode: 'read', observer: observers[0] } : { mode: 'stale' }
   return { mode: 'skip' }
 }
 
@@ -142,6 +140,14 @@ export function createBridge(options: BridgeOptions): Bridge {
   const debounceMs = options.debounceMs ?? 250
   const maxDebounceMs = options.maxDebounceMs ?? 2000
   const slots = new Map<string, Slot>()
+  const refreshers = new Map<number, { consumer: LiveRefresher; scope: string }>()
+  let nextRefresher = 0
+  let disposed = false
+  const scopeKey = () => hashKey(options.scope())
+  const refresherOf = (id: number) => {
+    const registration = refreshers.get(id)
+    return registration?.scope === scopeKey() ? registration.consumer : undefined
+  }
   let generation = 0
 
   const inScope = (query: Query) => partialMatchKey(query.queryKey, options.scope())
@@ -151,6 +157,8 @@ export function createBridge(options: BridgeOptions): Bridge {
     if (!slot) {
       slot = {
         timer: null,
+        dueAt: 0,
+        resume: false,
         firstAt: null,
         lastReadAt: Number.NEGATIVE_INFINITY,
         dirty: false,
@@ -167,14 +175,18 @@ export function createBridge(options: BridgeOptions): Bridge {
     void queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true, refetchType: 'none' })
 
   const schedule = (key: string, slot: Slot, delay = 0) => {
+    if (key.startsWith('r:') && !refresherOf(Number(key.slice(2)))) return
     const now = Date.now()
     if (slot.firstAt === null) slot.firstAt = now
-    const due = Math.max(
+    let due = Math.max(
       Math.min(now + debounceMs, slot.firstAt + maxDebounceMs),
       now + delay,
       slot.lastReadAt + minSpacingMs,
     )
+    // A spread may bring a pending read forward, but must not postpone it.
+    if (delay > 0 && slot.timer !== null) due = Math.min(due, slot.dueAt)
     if (slot.timer !== null) clearTimeout(slot.timer)
+    slot.dueAt = due
     const at = generation
     slot.timer = setTimeout(() => {
       if (at === generation) fire(key)
@@ -197,32 +209,41 @@ export function createBridge(options: BridgeOptions): Bridge {
       return
     }
     const { mode, observer } = judge(query, slot.reconcile)
-    slot.reconcile = false
-    if (mode === 'stale') markStale(query)
+    if (mode === 'stale') {
+      markStale(query)
+      rememberHidden(key, slot.cause, slot.reconcile, query)
+    }
     if (mode !== 'read' || !observer) return
     if (query.state.fetchStatus !== 'idle') {
       slot.dirty = true
       return
     }
+    slot.reconcile = false
+    slot.resume = false
     slot.lastReadAt = Date.now()
     options.onRead?.(slot.cause)
     void observer.refetch({ cancelRefetch: false })
   }
 
   const fireRefresher = (key: string, slot: Slot) => {
-    const refresher = refreshers.get(Number(key.slice(2)))
+    const refresher = refresherOf(Number(key.slice(2)))
     if (!refresher) {
       slots.delete(key)
       return
     }
     const polling = refresher.polling?.() ?? true
     const reconcile = slot.reconcile
-    slot.reconcile = false
-    if (!(polling || reconcile) || !focusManager.isFocused()) return
+    if (!focusManager.isFocused()) {
+      slot.resume = reconcile && !polling
+      return
+    }
+    if (!(polling || reconcile)) return
     if (slot.inFlight) {
       slot.dirty = true
       return
     }
+    slot.reconcile = false
+    slot.resume = false
     slot.lastReadAt = Date.now()
     options.onRead?.(slot.cause)
     const at = generation
@@ -269,6 +290,25 @@ export function createBridge(options: BridgeOptions): Bridge {
     schedule(key, slot, delay)
   }
 
+  const rememberHidden = (key: string, cause: ReadCause, reconcile: boolean, query: Query) => {
+    if (!reconcile || focusManager.isFocused()) return
+    // Pollers (including closed gates) keep their normal next-poll behaviour.
+    if (!query.observers.length || query.observers.some((o) => o.options.refetchInterval !== undefined)) return
+    const slot = slotOf(key)
+    slot.cause = cause
+    slot.reconcile = true
+    slot.resume = true
+  }
+
+  const unsubscribeFocus = focusManager.subscribe((focused) => {
+    if (!focused) return
+    for (const [key, slot] of slots) {
+      if (!slot.resume) continue
+      slot.resume = false
+      schedule(key, slot)
+    }
+  })
+
   const reset = () => {
     generation += 1
     for (const slot of slots.values()) if (slot.timer !== null) clearTimeout(slot.timer)
@@ -276,6 +316,18 @@ export function createBridge(options: BridgeOptions): Bridge {
   }
 
   return {
+    registerRefresher(consumer) {
+      if (disposed) return () => {}
+      const id = nextRefresher++
+      refreshers.set(id, { consumer, scope: scopeKey() })
+      return () => {
+        refreshers.delete(id)
+        const key = 'r:' + id
+        const slot = slots.get(key)
+        if (slot && slot.timer !== null) clearTimeout(slot.timer)
+        slots.delete(key)
+      }
+    },
     hint(topic, ids) {
       for (const query of queryClient.getQueryCache().getAll()) {
         if (!inScope(query)) continue
@@ -283,10 +335,14 @@ export function createBridge(options: BridgeOptions): Bridge {
         if (matching.length === 0) continue
         const reconcile = matching.some((d) => d.reconcile === true)
         const { mode } = judge(query, reconcile)
-        if (mode === 'stale') markStale(query)
-        else if (mode === 'read') offer('q:' + query.queryHash, 'hint', reconcile)
+        if (mode === 'stale') {
+          markStale(query)
+          rememberHidden('q:' + query.queryHash, 'hint', reconcile, query)
+        } else if (mode === 'read') offer('q:' + query.queryHash, 'hint', reconcile)
       }
-      for (const [id, refresher] of refreshers) {
+      for (const id of refreshers.keys()) {
+        const refresher = refresherOf(id)
+        if (!refresher) continue
         if (refresher.topics.includes(topic) && idsMeet(refresher.ids, ids)) {
           offer('r:' + id, 'hint', refresher.reconcile === true)
         }
@@ -298,16 +354,23 @@ export function createBridge(options: BridgeOptions): Bridge {
         if (!inScope(query)) continue
         if (!declarationsOf(query).some((d) => d.reconcile === true)) continue
         const { mode } = judge(query, true)
-        if (mode === 'stale') markStale(query)
-        else if (mode === 'read') offer('q:' + query.queryHash, cause, true, delay())
+        if (mode === 'stale') {
+          markStale(query)
+          rememberHidden('q:' + query.queryHash, cause, true, query)
+        } else if (mode === 'read') offer('q:' + query.queryHash, cause, true, delay())
       }
-      for (const [id, refresher] of refreshers) {
+      for (const id of refreshers.keys()) {
+        const refresher = refresherOf(id)
+        if (!refresher) continue
         if (refresher.reconcile === true) offer('r:' + id, cause, true, delay())
       }
     },
     reset,
     dispose() {
+      disposed = true
       reset()
+      refreshers.clear()
+      unsubscribeFocus()
       unsubscribe()
     },
   }

@@ -11,15 +11,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   its bounded event-stream parser in `eventStreamParser.ts`; no dependency added): `fetch` with an abort signal, a
   status and `Content-Type` check before anything is parsed, an idle watchdog, unbounded full-jitter reconnects with a
   cap (`retry:`, `Retry-After`, `online`), a visible-tab-only mode, and headers from a function called on each
-  connect. A 401 or 403 backs off and calls no session endpoint. `useEventStream` runs on it only when an option asks
+  connect. A 401 or 403 backs off and calls no session endpoint. The idle watchdog also bounds connection setup; the
+  last `retry:` persists across connections as a floor under the jittered backoff; server delays (`retry:`,
+  `Retry-After`, `bye`, the heartbeat's watchdog) are bounded to 500 ms–10 min; every `data:` line counts toward the
+  event bound; an id-only block or an empty `id:` updates the reconnect cursor. `useEventStream` runs on it only when an option asks
   for it (`reconnect`, `visibleOnly`, `idleTimeoutMs`, `maxLineLength`, `maxEventLength`, or `headers` as a
   function); without them it keeps `@microsoft/fetch-event-source` and its 2, 5 and 10 s retries, unchanged
   ([ADR-016](docs/architecture-decisions/ADR-016-a-live-query-extra-for-the-vue-template.md)).
 - New `live_query` extra (`app-shell`, needs `event_stream`): `src/shared/live/` with the version-1 protocol
   (`hello`, `hint`, `status`, `gap`, `bye`), `createLive` (one stream per application, keyed by tenant scope),
   `liveQuery(options, { topics, ids?, reconcile? })`, which merges `{ live }` into a query's `meta`, a bridge that
-  re-reads a matching query while it polls in a visible tab (debounced, at least 5 s apart, never cancelling a read),
-  `useLiveRefresh`, `useLiveStatus`, and `installFakeLive` for tests. Both extras only add files: nothing generated
+  re-reads a matching query while it polls in a visible tab (debounced, at least 5 s apart, never cancelling a read;
+  a query with `reconcile: true` and no configured interval also re-reads on `hello` and `gap` and makes up a read
+  missed while hidden), `useLiveRefresh({ live, topics, refresh })` for stores, bound to that instance and its scope
+  at registration, `useLiveStatus`, and `installFakeLive` for tests. Both extras only add files: nothing generated
   imports them, and an `app-shell` render without them is unchanged.
 - **Changed, `crud-app`:** it renders every extra but `live_query`, so an update brings `openEventStream.ts`,
   `eventStreamParser.ts` and their tests, and changes `useEventStream.ts` and its test; `useEventStream`'s defaults

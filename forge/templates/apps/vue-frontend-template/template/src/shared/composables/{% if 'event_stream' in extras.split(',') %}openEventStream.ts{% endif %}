@@ -12,14 +12,15 @@
  *   the schedule. With a `ReconnectPolicy` there is no budget: the n-th failure
  *   in a row waits a random time up to `min(capMs, baseMs × 2^n)`, and the count
  *   resets once a stream has stayed open `resetAfterMs`. A stream the server
- *   ends is reconnected after its `retry:` field, or the policy's delay. A
- *   `Retry-After` header sets a floor under the next delay. Going back `online`
- *   reconnects within `onlineJitterMs`.
+ *   interrupts keeps its last `retry:` as a floor plus jitter, under the policy
+ *   cap. `Retry-After` also adds jitter, under the 10 minute server-delay cap.
+ *   Going back `online` reconnects within `onlineJitterMs`.
  * - **401 and 403.** They back off like any failure. The transport never
  *   calls a session endpoint, never refreshes a token and never signs anyone
  *   out: the application's own requests stay the only path that does.
- * - **Idle.** With `idleTimeoutMs`, a stream that delivers no byte (a
- *   keepalive comment counts) for that long is closed and reconnected.
+ * - **Idle.** The watchdog covers connection setup too. With `idleTimeoutMs`,
+ *   a stream that delivers no byte (a keepalive comment counts) for that long
+ *   is closed and reconnected.
  * - **Hidden tab.** With `visibleOnly`, the stream closes after the tab stays
  *   hidden `hiddenDelayMs` and opens again when it is visible.
  */
@@ -85,7 +86,7 @@ export interface OpenEventStreamOptions {
   reconnect?: ReconnectPolicy | ReconnectSchedule
   /** Close while the tab is hidden: `true` after 30 s, or after `hiddenDelayMs`. */
   visibleOnly?: boolean | { hiddenDelayMs: number }
-  /** Close and reconnect a stream silent this long. 0 or unset: no watchdog. */
+  /** Bound connection setup and stream silence. 0 or unset: no watchdog. */
   idleTimeoutMs?: number
   maxLineLength?: number
   maxEventLength?: number
@@ -99,7 +100,7 @@ export interface OpenEventStreamOptions {
 export interface EventStreamHandle {
   readonly state: EventStreamState
   readonly lastEventId: string
-  /** Drop the current connection and connect again after `delayMs` (default now). */
+  /** Drop the connection; omitted delay means now, supplied delays are clamped. */
   reconnect(delayMs?: number): void
   /** Change the idle watchdog, for example to twice the server's announced heartbeat. */
   setIdleTimeout(ms: number): void
@@ -109,16 +110,23 @@ export interface EventStreamHandle {
 
 const DEFAULT_SCHEDULE: readonly number[] = [2000, 5000, 10000]
 const DEFAULT_HIDDEN_DELAY_MS = 30_000
-const MAX_RETRY_AFTER_MS = 600_000
+// Server-controlled delays must stay well below the native 2^31 - 1 ms limit.
+// Reconnects and heartbeat watchdogs use 500 ms..10 min; retry/bye additionally
+// respect the policy cap. Zero supplied by a server must never cause a tight loop.
+const MAX_SERVER_DELAY_MS = 600_000
+export function clampStreamDelay(ms: number, capMs = MAX_SERVER_DELAY_MS): number {
+  const cap = Math.min(Math.max(Number.isNaN(capMs) ? MAX_SERVER_DELAY_MS : capMs, 500), MAX_SERVER_DELAY_MS)
+  return Math.min(Math.max(Number.isNaN(ms) ? 500 : ms, 500), cap)
+}
 
 /** `Retry-After` in milliseconds (seconds or an HTTP date), or undefined. */
 export function parseRetryAfter(value: string | null, now = Date.now()): number | undefined {
   if (!value) return undefined
   const trimmed = value.trim()
-  if (/^\d+$/.test(trimmed)) return Math.min(Number(trimmed) * 1000, MAX_RETRY_AFTER_MS)
+  if (/^\d+$/.test(trimmed)) return clampStreamDelay(Number(trimmed) * 1000)
   const date = Date.parse(trimmed)
   if (Number.isNaN(date)) return undefined
-  return Math.min(Math.max(date - now, 0), MAX_RETRY_AFTER_MS)
+  return clampStreamDelay(date - now)
 }
 
 function isEventStream(response: Response): boolean {
@@ -137,6 +145,7 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
   const policy = options.reconnect ?? { schedule: DEFAULT_SCHEDULE }
   const schedule = 'schedule' in policy ? policy.schedule : null
   const jitter = 'schedule' in policy ? null : policy
+  const retryCap = clampStreamDelay(jitter ? (jitter.capMs ?? 30_000) : MAX_SERVER_DELAY_MS)
   const hiddenDelayMs =
     options.visibleOnly === undefined || options.visibleOnly === false
       ? null
@@ -146,7 +155,7 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
 
   let state: EventStreamState = 'connecting'
   let lastEventId = options.initialLastEventId ?? ''
-  let idleTimeoutMs = options.idleTimeoutMs ?? 0
+  let idleTimeoutMs = options.idleTimeoutMs ? clampStreamDelay(options.idleTimeoutMs) : 0
   let failures = 0
   let serverRetryMs: number | undefined
   let retryAfterMs: number | undefined
@@ -179,7 +188,10 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
     controller = null
   }
 
+  const current = (token: number) => !disposed && token === attempt
+
   const armIdle = (token: number) => {
+    if (!current(token)) return
     idleTimer = clear(idleTimer)
     if (idleTimeoutMs > 0) {
       idleTimer = setTimeout(() => {
@@ -203,7 +215,9 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
 
   const scheduleConnect = (delay: number) => {
     reconnectTimer = clear(reconnectTimer)
+    const token = attempt
     setState('waiting')
+    if (!current(token)) return
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null
       connect()
@@ -213,26 +227,18 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
   const fail = (token: number, error: EventStreamError) => {
     if (disposed || token !== attempt) return
     abortAttempt()
+    const next = attempt
     options.onError?.(error)
-    if (state === 'paused') return
-    if (error.kind === 'ended') {
-      // The server ended a healthy stream: its `retry:` value, else the policy.
-      const delay = serverRetryMs ?? backoff()
-      if (delay === null) {
-        setState('error')
-        return
-      }
-      scheduleConnect(delay)
-      return
-    }
+    if (!current(next) || state === 'paused') return
     const delay = backoff()
     if (delay === null) {
       setState('error')
       return
     }
-    const floor = retryAfterMs ?? 0
+    const floor = Math.max(serverRetryMs ?? 0, retryAfterMs ?? 0)
+    const cap = retryAfterMs === undefined ? retryCap : MAX_SERVER_DELAY_MS
     retryAfterMs = undefined
-    scheduleConnect(Math.max(delay, floor))
+    scheduleConnect(floor ? Math.min(floor + delay, cap) : delay)
   }
 
   const resolveHeaders = async (): Promise<Record<string, string>> => {
@@ -243,17 +249,19 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
     return headers
   }
 
-  const read = async (token: number, response: Response) => {
+  const read = async (token: number, response: Response, signal: AbortSignal) => {
     const parser = createEventStreamParser({
       initialLastEventId: lastEventId,
       maxLineLength: options.maxLineLength,
       maxEventLength: options.maxEventLength,
       onRetry: (ms) => {
-        serverRetryMs = ms
+        if (current(token)) serverRetryMs = clampStreamDelay(ms, retryCap)
+      },
+      onLastEventId: (id) => {
+        if (current(token)) lastEventId = id
       },
       onMessage: (message) => {
-        if (token !== attempt) return
-        lastEventId = message.id
+        if (!current(token)) return
         try {
           options.onMessage(message)
         } catch (err) {
@@ -262,7 +270,6 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
       },
     })
     const reader = response.body!.getReader()
-    const signal = controller!.signal
     signal.addEventListener('abort', () => void reader.cancel().catch(() => {}), { once: true })
     try {
       for (;;) {
@@ -275,6 +282,7 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
         }
         armIdle(token)
         parser.push(value)
+        if (!current(token)) return
       }
     } catch (err) {
       if (token !== attempt) return
@@ -284,11 +292,14 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
 
   const connect = async () => {
     if (disposed) return
+    reconnectTimer = clear(reconnectTimer)
     abortAttempt()
     const token = attempt
     controller = new AbortController()
     const signal = controller.signal
     setState('connecting')
+    if (!current(token)) return
+    armIdle(token)
     let headers: Record<string, string>
     try {
       headers = await resolveHeaders()
@@ -320,8 +331,12 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
       fail(token, { kind, status })
       return
     }
-    serverRetryMs = undefined
+    idleTimer = clear(idleTimer)
     setState('open')
+    if (!current(token)) {
+      void response.body.cancel().catch(() => {})
+      return
+    }
     if (schedule) {
       failures = 0
     } else {
@@ -330,7 +345,7 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
       }, jitter!.resetAfterMs ?? 60_000)
     }
     armIdle(token)
-    void read(token, response)
+    void read(token, response, signal)
   }
 
   const onVisibility = () => {
@@ -378,16 +393,16 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
     get lastEventId() {
       return lastEventId
     },
-    reconnect(delayMs = 0) {
+    reconnect(delayMs) {
       // A paused stream connects when the tab is visible again, with fresh headers.
       if (disposed || state === 'paused') return
       abortAttempt()
       failures = 0
-      if (delayMs > 0) scheduleConnect(delayMs)
+      if (delayMs !== undefined) scheduleConnect(clampStreamDelay(delayMs, retryCap))
       else void connect()
     },
     setIdleTimeout(ms) {
-      idleTimeoutMs = ms
+      idleTimeoutMs = ms === 0 ? 0 : clampStreamDelay(ms)
       if (state === 'open') armIdle(attempt)
     },
     close() {

@@ -25,17 +25,17 @@ const ids = z.array(z.string().min(1))
 export const helloFrame = z.object({
   v: z.number().int(),
   topics: z.array(topic),
-  heartbeat_s: z.number().positive(),
-  rotate_in_s: z.number().nonnegative(),
+  heartbeat_s: z.number().finite().positive(),
+  rotate_in_s: z.number().finite().nonnegative(),
 })
 
 export const hintFrame = z.object({ topic, ids: ids.optional() })
 
 export const statusFrame = z.object({ topics: z.array(topic) })
 
-export const gapFrame = z.object({ spread_ms: z.number().nonnegative() })
+export const gapFrame = z.object({ spread_ms: z.number().finite().nonnegative() })
 
-export const byeFrame = z.object({ reason: z.string(), retry_ms: z.number().nonnegative() })
+export const byeFrame = z.object({ reason: z.string(), retry_ms: z.number().finite().nonnegative() })
 
 export type HelloFrame = z.infer<typeof helloFrame>
 export type HintFrame = z.infer<typeof hintFrame>

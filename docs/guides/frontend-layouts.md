@@ -249,9 +249,13 @@ files: nothing generated imports them, and the project composes them.
 - **The bridge.** A hint re-reads a query whose key starts with the scope, whose
   `liveQuery` declaration lists the topic (and whose ids, if any, meet the hint's),
   while one of its observers polls in a visible tab: through that observer, as its
-  next poll would. In a hidden tab, or without an enabled observer, the query is
-  only marked stale; a query that does not poll is left alone unless it declares
-  `reconcile: true`, which also re-reads it on `hello` and `gap`. A consumer's
+  next poll would. In a hidden tab it is only marked stale, unless an observer
+  polls with `refetchIntervalInBackground`; without an enabled observer it is
+  only marked stale too. A query with no interval configured is left alone unless
+  it declares `reconcile: true`, which also re-reads it on `hello` and `gap` and
+  makes up hidden-tab reads on return. A configured closed gate blocks those
+  reads. Store registrations bind to the supplied live instance and its current
+  scope; register again to follow a different tenant. A consumer's
   hint-driven reads are debounced (250 ms, at most 2 s) and at least 5 s apart,
   and a read in flight is never cancelled.
 
@@ -259,7 +263,7 @@ files: nothing generated imports them, and the project composes them.
 // Where the signed-in shell mounts (a layout wrapper's setup, for one):
 import { createLive } from '@/shared/live'
 
-createLive({
+const live = createLive({
   url: '/api/live/v1/stream',
   queryClient: useQueryClient(),
   scope: () => (tenant.value ? ['app', tenant.value] : []),  // the keys hints may reach
@@ -272,12 +276,12 @@ useQuery(liveQuery({ queryKey, queryFn, refetchInterval: 60_000, meta: { suppres
   { topics: ['orders'] }))
 
 // A store that is not one query:
-useLiveRefresh({ topics: ['orders'], refresh: () => store.reload(), polling: () => store.watching })
+useLiveRefresh({ live, topics: ['orders'], refresh: () => store.reload(), polling: () => store.watching })
 
 // In a test (Vitest): frames take the real path, without a network.
 import { installFakeLive } from '@/shared/live/testing'
-const live = installFakeLive()
-live.hello(['orders']); live.hint('orders', ['o-1'])
+const fake = installFakeLive()
+fake.hello(['orders']); fake.hint('orders', ['o-1'])
 ```
 
 `useLiveStatus()` reports the stream's state and live topics, and `createLive`'s

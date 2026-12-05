@@ -51,9 +51,18 @@ channel, and its own docstring rules out a shared multi-tenant bus.
      with its own event-stream parser, which bounds line and frame sizes. No
      dependency is added.
    - It checks the status and `Content-Type` before a stream counts as open.
-   - An idle watchdog closes the stream after twice the server's heartbeat.
+   - The idle watchdog also bounds connection setup, before a response arrives.
+     After opening it closes the stream after twice the server's heartbeat.
    - Reconnects can be unbounded, with full-jitter backoff and a cap,
-     honouring `retry:`, `Retry-After` and `online`.
+     honouring `retry:`, `Retry-After` and `online`. The last `retry:` persists
+     across connections and interruptions, as a floor with jitter on top.
+     Server reconnect delays have a 500 ms floor; `retry:` and `bye.retry_ms`
+     are capped by the policy (30 s by default), itself bounded to 500 ms–10 min.
+     `Retry-After` adds jitter and caps the total at 10 min. Heartbeat-derived
+     watchdogs use 500 ms–10 min too, below the native 2^31−1 ms timer limit.
+     Non-finite JSON durations are rejected; overflowing numeric SSE/header
+     delays saturate at the ceiling. Empty ids reset the reconnect cursor, and
+     id-only completed blocks update it too.
    - A visible-tab-only mode closes the stream after a hidden delay and
      reopens it on return.
    - Headers can come from a function, called on each connect.
@@ -74,7 +83,8 @@ channel, and its own docstring rules out a shared multi-tenant bus.
      | `bye` | `{reason, retry_ms}` | the server closes; reconnect after `retry_ms` |
 
      Unknown events and topics are ignored. An unknown `v` closes the stream.
-   - **`createLive({ url, scope, headers, enabled })`.** `scope` returns the
+   - **`createLive({ url, queryClient, scope, headers, enabled })`.** `queryClient`
+     is required. `scope` returns the
      query-key prefix of the current tenant (or `[]`), `headers` the request
      headers, and `enabled` whether a stream should run.
    - **`liveQuery(options, { topics, ids? })`.** It merges `{ live }` into the
@@ -83,8 +93,13 @@ channel, and its own docstring rules out a shared multi-tenant bus.
      `query-client.ts` already declares `queryMeta`, and a second
      declaration would not type-check. The bridge reads `live` from the
      query's observers' options, never from the cache entry's: an imperative
-     `fetchQuery` replaces the entry's options, including `meta`. `useLiveRefresh({ topics,
-     refresh })` serves stores that are not a single query, and
+     `fetchQuery` replaces the entry's options, including `meta`. Plain, ref,
+     getter and reactive options retain their reactivity through `useQuery`.
+     `useLiveRefresh({ live, topics, refresh })` serves stores that are not a
+     single query. Each registration binds to that live instance and its scope
+     at registration; scope is checked before scheduling and executing. A
+     retained A registration is dormant in B and eligible again on return to A.
+     Register again to follow a different scope.
      `useLiveStatus()` serves tests and telemetry.
    - **The bridge's matching.**
      - A query matches a hint when its key starts with `scope`, it lists the
@@ -94,17 +109,27 @@ channel, and its own docstring rules out a shared multi-tenant bus.
        `refetchInterval` resolves to a number and the tab is visible, unless
        that observer sets `refetchIntervalInBackground`. Every observer is
        considered, not only the options last written to the cache entry. In
-       a hidden tab a hint only marks the query stale.
+       a hidden tab a hint only marks the query stale, except for an observer
+       with `refetchIntervalInBackground`: its hint brings forward a read it
+       would make while hidden anyway.
      - A consumer's hint-driven reads are at least 5 s apart (configurable).
        Hints within that spacing collapse into one read.
      - A consumer re-reads on `hello` and `gap` only when it opts in with
        `reconcile: true`. Such a consumer also takes hints while it does not
-       poll, through its first enabled observer, in a visible tab. A poller
-       whose gate is closed is never taken for a consumer that does not poll.
+       poll, in a visible tab, when none of the query's enabled observers
+       configures a `refetchInterval`. A configured interval resolving to
+       false (a function returning false included) closes the gate for every
+       observer of the query: hints, `hello` and `gap` read nothing,
+       reconciliation or not. Gates are checked again when a read is due.
+     - On return to a visible tab, non-polling reconciling queries and stores
+       make up reads marked stale or skipped while hidden, respecting spacing
+       and gates. Polling consumers keep their next-poll behaviour.
      - Each consumer has a 250 ms trailing debounce (2 s maximum). A consumer
-       already reading is marked dirty and re-reads after that read, never
-       cancelled. Inactive queries are only marked stale.
-     - A generation counter drops frames from an earlier scope.
+       already reading keeps its reconciliation eligibility, is marked dirty
+       and re-reads after that read, never cancelled. A gap spread cannot
+       postpone a pending hint. Inactive queries are only marked stale.
+     - A generation counter drops frames from an earlier scope. Only changes
+       in enabled or the scope's hash reset the stream, not equal replacements.
    - **`installFakeLive()`**, for tests: `hint()`, `gap()`, `hello()` and
      `status()`.
 3. **Extras add files only.** Neither extra edits `main.ts`, `App.vue` or any

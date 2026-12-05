@@ -49,6 +49,28 @@ must keep every screen and every request as it is. So every item here is opt-in,
   `event_stream` and `live_query`.
 - **Coverage** above 80 % on the rendered application, as the lane requires.
 
+## Review round 1
+
+Codex and Fable reviewed the pull request. The accepted findings and what changed:
+
+- **Transport.** T1: every `data:` line counts toward the event bound, so empty lines cannot grow the buffer. T2: the
+  idle watchdog also bounds connection setup (no new option). T3: a reconnect clears a pending retry timer. T4:
+  `close()` inside `onStateChange` or `onError` stops the attempt: no read, no timer, no state reversal. T5: the last
+  `retry:` persists across connections and interruptions, as a floor under the jittered backoff. T6: server delays
+  (`retry:`, `Retry-After`, `bye.retry_ms`, the heartbeat's watchdog) are bounded to 500 ms–10 min, `retry:` and
+  `bye` also by the policy's cap, and `Retry-After` gets jitter on top. T7: an id-only block or an empty `id:` updates
+  the reconnect cursor.
+- **Bridge.** B1: a reconciling consumer that turns dirty during a read keeps its eligibility. B2: a non-polling
+  reconciling consumer makes up, on return to a visible tab, a read it missed while hidden; pollers wait for their next
+  poll. B3: an equal `enabled` or scope value does not reconnect. B4: `useLiveRefresh({ live, … })` binds a store to
+  that instance and its scope at registration, so a store of tenant A never runs for B. B5: a configured interval whose
+  gate is closed holds the query for every observer, reconciliation included, and is checked again when a read is
+  due. B7: a `gap` spread never postpones a pending hint. B8: ref, getter and reactive options stay reactive through
+  `liveQuery`.
+- **Docs.** The `liveQuery.ts` comment; `queryClient` in ADR-016's `createLive` signature.
+- **Rejected.** B6, stop hint-driven reads in a hidden tab for an observer with `refetchIntervalInBackground`: that
+  observer reads in the background anyway, and the hint only brings its read forward. ADR-016 states the exception.
+
 ## Gate
 
 Before this pull request merges, kartra-ai's recipe is regenerated twice with its build, and the output is attached

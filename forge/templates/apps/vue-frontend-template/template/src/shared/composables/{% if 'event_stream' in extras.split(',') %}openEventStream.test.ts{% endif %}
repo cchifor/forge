@@ -217,6 +217,7 @@ describe('openEventStream', () => {
 
   it('reconnects a stream the server ended after its retry field', async () => {
     const s = stream()
+    vi.spyOn(Math, 'random').mockReturnValue(0)
     fetchMock.mockResolvedValueOnce(s.response).mockResolvedValueOnce(stream().response)
     const { errors } = open({ reconnect: { baseMs: 1000, capMs: 30_000 } })
     await settle()
@@ -244,7 +245,7 @@ describe('openEventStream', () => {
     const now = Date.parse('2026-01-01T00:00:00Z')
     expect(parseRetryAfter('3', now)).toBe(3000)
     expect(parseRetryAfter('Thu, 01 Jan 2026 00:00:30 GMT', now)).toBe(30_000)
-    expect(parseRetryAfter('Wed, 31 Dec 2025 00:00:00 GMT', now)).toBe(0)
+    expect(parseRetryAfter('Wed, 31 Dec 2025 00:00:00 GMT', now)).toBe(500)
     expect(parseRetryAfter('99999', now)).toBe(600_000)
     expect(parseRetryAfter('soon', now)).toBeUndefined()
     expect(parseRetryAfter(null, now)).toBeUndefined()
@@ -414,5 +415,114 @@ describe('openEventStream', () => {
     s.push('data: 1\n\ndata: 2\n\n')
     await settle()
     expect(seen).toEqual(['1', '2'])
+  })
+})
+
+describe('transport regression boundaries', () => {
+  it('times out a fetch whose response never arrives', async () => {
+    fetchMock.mockImplementation(() => new Promise<Response>(() => {}))
+    const { errors } = open({ idleTimeoutMs: 1000, reconnect: { schedule: [] } })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(errors).toEqual([{ kind: 'idle' }])
+    expect(fetchMock.mock.calls[0]![1].signal.aborted).toBe(true)
+    expect(handle!.state).toBe('error')
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('clears a pending retry on immediate reconnect', async () => {
+    fetchMock.mockRejectedValueOnce(new Error('offline')).mockImplementation(() => Promise.resolve(stream().response))
+    open({ reconnect: { schedule: [1000] } })
+    await settle()
+    handle!.reconnect()
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(handle!.state).toBe('open')
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each(['open', 'error'] as const)('can close from the %s callback without resurrecting the attempt', async (callback) => {
+    const states: EventStreamState[] = []
+    const s = stream()
+    fetchMock.mockResolvedValueOnce(callback === 'open' ? s.response : reply(503))
+    open({
+      reconnect: {}, idleTimeoutMs: 1000,
+      onStateChange(state) {
+        states.push(state)
+        if (callback === 'open' && state === 'open') handle!.close()
+      },
+      onError() { handle!.close() },
+    })
+    await settle()
+    expect(states).toEqual(callback === 'open' ? ['open', 'closed'] : ['closed'])
+    expect(vi.getTimerCount()).toBe(0)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(handle!.state).toBe('closed')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps retry across interruptions and connections, with jitter on top', async () => {
+    const first = stream()
+    const second = stream()
+    fetchMock.mockResolvedValueOnce(first.response).mockResolvedValueOnce(second.response).mockResolvedValueOnce(stream().response)
+    vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    open({ reconnect: { baseMs: 1000, capMs: 30_000 } })
+    await settle()
+    first.push('retry: 7000\n\n')
+    await settle()
+    first.fail(new Error('interrupted'))
+    await settle()
+    await vi.advanceTimersByTimeAsync(7499)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    second.end() // No replacement retry: retain 7000, plus the next backoff.
+    await settle()
+    await vi.advanceTimersByTimeAsync(7999)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it.each([['0', 500], ['4294967296', 30_000], ['9'.repeat(400), 30_000]] as const)(
+    'clamps retry %s to a finite delay', async (retry, delay) => {
+      const s = stream()
+      fetchMock.mockResolvedValueOnce(s.response).mockResolvedValueOnce(stream().response)
+      vi.spyOn(Math, 'random').mockReturnValue(0)
+      open({ reconnect: {} })
+      await settle()
+      s.push(`retry: ${retry}\n\n`)
+      s.end()
+      await settle()
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    },
+  )
+
+  it('adds jitter after Retry-After, and bounds zero and overflow', async () => {
+    expect(parseRetryAfter('0')).toBe(500)
+    expect(parseRetryAfter('9'.repeat(400))).toBe(600_000)
+    fetchMock.mockResolvedValueOnce(reply(503, { 'Retry-After': '20' })).mockResolvedValueOnce(stream().response)
+    vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    open({ reconnect: {} })
+    await vi.advanceTimersByTimeAsync(20_499)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['next', ''])('uses a completed id-only block as the reconnect cursor: %j', async (id) => {
+    const s = stream()
+    fetchMock.mockResolvedValueOnce(s.response).mockResolvedValueOnce(stream().response)
+    const { messages } = open({ initialLastEventId: 'old' })
+    await settle()
+    s.push(`id: ${id}\n\n`)
+    await settle()
+    expect(handle!.lastEventId).toBe(id)
+    expect(messages).toEqual([])
+    handle!.reconnect()
+    await settle()
+    expect(fetchMock.mock.calls[1]![1].headers['Last-Event-ID']).toBe(id || undefined)
   })
 })

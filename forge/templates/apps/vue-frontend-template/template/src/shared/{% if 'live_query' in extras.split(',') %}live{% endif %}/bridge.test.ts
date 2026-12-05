@@ -3,11 +3,14 @@ import {
   focusManager,
   QueryClient,
   QueryObserver,
+  useQuery,
   type QueryKey,
   type QueryObserverOptions,
 } from '@tanstack/vue-query'
 
-import { createBridge, registerRefresher, type BridgeOptions, type ReadCause } from './bridge'
+import { effectScope, nextTick, reactive, ref } from 'vue'
+
+import { createBridge, type BridgeOptions, type ReadCause } from './bridge'
 import { liveQuery, type LiveDeclaration } from './liveQuery'
 
 let client: QueryClient
@@ -329,7 +332,7 @@ describe('the bridge: hello and gap', () => {
 describe('the bridge: stores (useLiveRefresh)', () => {
   it('refreshes a store on its topics and ids, debounced and spaced', async () => {
     const refresh = vi.fn()
-    cleanups.push(registerRefresher({ topics: ['t'], ids: ['x'], refresh }))
+    cleanups.push(bridge.registerRefresher({ topics: ['t'], ids: ['x'], refresh }))
     bridge.hint('other')
     bridge.hint('t', ['y'])
     await vi.advanceTimersByTimeAsync(1000)
@@ -347,9 +350,9 @@ describe('the bridge: stores (useLiveRefresh)', () => {
   it('waits for a refresh in flight, then refreshes again', async () => {
     let finish!: () => void
     const refresh = vi.fn(() => new Promise<void>((resolve) => (finish = resolve)))
-    cleanups.push(registerRefresher({ topics: ['t'], refresh }))
     bridge.dispose()
     start({ minSpacingMs: 0 })
+    cleanups.push(bridge.registerRefresher({ topics: ['t'], refresh }))
     bridge.hint('t')
     await vi.advanceTimersByTimeAsync(250)
     bridge.hint('t')
@@ -363,8 +366,8 @@ describe('the bridge: stores (useLiveRefresh)', () => {
   it('skips a store that does not poll unless it reconciles, and any store in a hidden tab', async () => {
     const quiet = vi.fn()
     const reconciling = vi.fn()
-    cleanups.push(registerRefresher({ topics: ['t'], refresh: quiet, polling: () => false }))
-    cleanups.push(registerRefresher({ topics: ['t'], refresh: reconciling, polling: () => false, reconcile: true }))
+    cleanups.push(bridge.registerRefresher({ topics: ['t'], refresh: quiet, polling: () => false }))
+    cleanups.push(bridge.registerRefresher({ topics: ['t'], refresh: reconciling, polling: () => false, reconcile: true }))
     bridge.hint('t')
     await vi.advanceTimersByTimeAsync(250)
     expect(quiet).not.toHaveBeenCalled()
@@ -383,7 +386,7 @@ describe('the bridge: stores (useLiveRefresh)', () => {
     const refresh = vi.fn(() => {
       throw new Error('store bug')
     })
-    const remove = registerRefresher({ topics: ['t'], refresh })
+    const remove = bridge.registerRefresher({ topics: ['t'], refresh })
     bridge.hint('t')
     await vi.advanceTimersByTimeAsync(250)
     expect(refresh).toHaveBeenCalledTimes(1)
@@ -392,5 +395,164 @@ describe('the bridge: stores (useLiveRefresh)', () => {
     remove()
     await vi.advanceTimersByTimeAsync(10_000)
     expect(refresh).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('bridge regressions', () => {
+  it('retains reconciliation while a non-polling query is dirty during a fetch', async () => {
+    let finish!: (value: string) => void
+    const queryFn = vi.fn(() => new Promise<string>((resolve) => { finish = resolve }))
+    observe(['app', 'a', 'r'], { topics: ['t'], reconcile: true }, {}, queryFn)
+    await settle()
+    bridge.hint('t')
+    await vi.advanceTimersByTimeAsync(250)
+    finish('first')
+    await vi.advanceTimersByTimeAsync(250)
+    expect(queryFn).toHaveBeenCalledTimes(2)
+    finish('second')
+  })
+
+  it('retains reconciliation while a non-polling store is dirty during a fetch', async () => {
+    let finish!: () => void
+    const refresh = vi.fn(() => new Promise<void>((resolve) => { finish = resolve }))
+    cleanups.push(bridge.registerRefresher({ topics: ['t'], reconcile: true, polling: () => false, refresh }))
+    bridge.hint('t')
+    await vi.advanceTimersByTimeAsync(250)
+    bridge.hint('t')
+    await vi.advanceTimersByTimeAsync(5000)
+    finish()
+    await vi.advanceTimersByTimeAsync(250)
+    expect(refresh).toHaveBeenCalledTimes(2)
+    finish()
+  })
+
+  it.each([false, true])('makes up hidden reads for non-polling reconcilers only (hidden during debounce: %s)', async (duringDebounce) => {
+    const reconciling = observe(['app', 'a', 'r'], { topics: ['t'], reconcile: true }, { refetchOnWindowFocus: false })
+    const polling = observe(['app', 'a', 'p'], { topics: ['t'], reconcile: true }, { ...POLL, refetchOnWindowFocus: false })
+    const refresh = vi.fn()
+    const pollRefresh = vi.fn()
+    cleanups.push(bridge.registerRefresher({ topics: ['t'], reconcile: true, polling: () => false, refresh }))
+    cleanups.push(bridge.registerRefresher({ topics: ['t'], reconcile: true, refresh: pollRefresh }))
+    await settle()
+    if (!duringDebounce) focusManager.setFocused(false)
+    bridge.hint('t')
+    focusManager.setFocused(false)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(reconciling.queryFn).toHaveBeenCalledTimes(1)
+    expect(refresh).not.toHaveBeenCalled()
+    focusManager.setFocused(true)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(reconciling.queryFn).toHaveBeenCalledTimes(2)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(polling.queryFn).toHaveBeenCalledTimes(1)
+    expect(pollRefresh).not.toHaveBeenCalled()
+  })
+
+  it('respects spacing and gates when returning to the tab', async () => {
+    const { queryFn, observer } = observe(['app', 'a', 'r'], { topics: ['t'], reconcile: true })
+    await settle()
+    bridge.hint('t')
+    await vi.advanceTimersByTimeAsync(250)
+    focusManager.setFocused(false)
+    bridge.hint('t')
+    focusManager.setFocused(true)
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(queryFn).toHaveBeenCalledTimes(2)
+    observer.setOptions({ ...observer.options, enabled: false })
+    await vi.advanceTimersByTimeAsync(1)
+    expect(queryFn).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['hint', 'hello', 'gap'] as const)('respects a configured closed gate for %s reconciliation', async (cause) => {
+    let gate = false
+    const { queryFn } = observe(['app', 'a', 'r'], { topics: ['t'], reconcile: true }, { refetchInterval: () => gate ? 60_000 : false })
+    await settle()
+    const offer = () => cause === 'hint' ? bridge.hint('t') : bridge.reconcile(cause)
+    offer()
+    await vi.advanceTimersByTimeAsync(250)
+    expect(queryFn).toHaveBeenCalledTimes(1)
+    gate = true
+    offer()
+    gate = false
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(queryFn).toHaveBeenCalledTimes(1)
+  })
+
+  it('holds a query whose other observer has a closed gate, even for one that does not poll', async () => {
+    const free = observe(['app', 'a', 'r'], { topics: ['t'], reconcile: true })
+    observe(['app', 'a', 'r'], { topics: ['t'], reconcile: true }, { refetchInterval: () => false })
+    await settle()
+    bridge.hint('t')
+    bridge.reconcile('hello')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(free.queryFn).toHaveBeenCalledTimes(1)
+  })
+
+  it('never postpones a pending hint for a gap spread', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.9)
+    const { queryFn } = observe(['app', 'a', 'r'], { topics: ['t'], reconcile: true })
+    await settle()
+    bridge.hint('t')
+    await vi.advanceTimersByTimeAsync(200)
+    bridge.reconcile('gap', 10_000)
+    await vi.advanceTimersByTimeAsync(50)
+    expect(queryFn).toHaveBeenCalledTimes(2)
+  })
+
+  it('binds stores to their bridge and registration scope through A → B → A', async () => {
+    const refresh = vi.fn()
+    cleanups.push(bridge.registerRefresher({ topics: ['t'], reconcile: true, refresh }))
+    const other = createBridge({ queryClient: client, scope: () => scope })
+    cleanups.push(() => other.dispose())
+    other.hint('t')
+    await vi.advanceTimersByTimeAsync(250)
+    expect(refresh).not.toHaveBeenCalled()
+    bridge.hint('t')
+    scope = ['app', 'b'] // Execution checks scope even before reset runs.
+    await vi.advanceTimersByTimeAsync(250)
+    expect(refresh).not.toHaveBeenCalled()
+    bridge.reset()
+    bridge.hint('t')
+    bridge.reconcile('hello')
+    await vi.advanceTimersByTimeAsync(250)
+    expect(refresh).not.toHaveBeenCalled()
+    scope = ['app', 'a']
+    bridge.reset()
+    bridge.hint('t')
+    await vi.advanceTimersByTimeAsync(250)
+    expect(refresh).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['ref', 'getter', 'reactive'] as const)('tracks %s options through useQuery and the bridge', async (form) => {
+    const queryFn = vi.fn(async () => 'data')
+    const options = reactive({
+      queryKey: ['app', 'a', 'r'], queryFn, enabled: true,
+      refetchInterval: 60_000 as number | false, refetchOnWindowFocus: false,
+      meta: { suppressToast: true },
+    })
+    const input = form === 'ref' ? ref(options) : form === 'getter' ? () => options : options
+    const scope = effectScope()
+    scope.run(() => useQuery(liveQuery(input, { topics: ['t'], reconcile: true }), client))
+    cleanups.push(() => scope.stop())
+    await settle()
+    options.enabled = false
+    await nextTick()
+    bridge.hint('t')
+    await vi.advanceTimersByTimeAsync(250)
+    expect(queryFn).toHaveBeenCalledTimes(1)
+    options.enabled = true
+    options.refetchInterval = false
+    await nextTick()
+    await settle()
+    const before = queryFn.mock.calls.length
+    bridge.hint('t')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(queryFn).toHaveBeenCalledTimes(before)
+    options.refetchInterval = 60_000
+    await nextTick()
+    bridge.hint('t')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(queryFn).toHaveBeenCalledTimes(before + 1)
+    expect(client.getQueryCache().getAll()[0]!.meta).toMatchObject({ suppressToast: true, live: { topics: ['t'] } })
   })
 })

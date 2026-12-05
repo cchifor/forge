@@ -29,11 +29,13 @@ export interface EventStreamParserOptions {
   onMessage: (message: EventStreamMessage) => void
   /** A valid `retry` field: the reconnection delay, in milliseconds, the server asks for. */
   onRetry?: (ms: number) => void
+  /** Cursor after every completed block, including id-only blocks and empty resets. */
+  onLastEventId?: (id: string) => void
   /** The last event id to start from (`Last-Event-ID` of the request). */
   initialLastEventId?: string
   /** Longest line accepted, in UTF-16 code units. Default 65 536. */
   maxLineLength?: number
-  /** Longest event accepted (its fields' values together), in UTF-16 code units. Default 262 144. */
+  /** Longest event accepted (field values plus each data newline), in UTF-16 code units. Default 262 144. */
   maxEventLength?: number
 }
 
@@ -82,6 +84,7 @@ export function createEventStreamParser(options: EventStreamParserOptions): Even
   }
 
   const dispatch = () => {
+    options.onLastEventId?.(lastEventId)
     if (data.length === 0) {
       reset()
       return
@@ -93,7 +96,9 @@ export function createEventStreamParser(options: EventStreamParserOptions): Even
   }
 
   const field = (name: string, value: string) => {
-    eventLength += value.length
+    // Every data entry retains a newline, even when its value is empty.
+    // This also bounds the number of buffered entries by maxEvent.
+    eventLength += value.length + (name === 'data' ? 1 : 0)
     if (eventLength > maxEvent) throw new EventStreamLimitError('event', eventLength)
     switch (name) {
       case 'data':
@@ -108,7 +113,7 @@ export function createEventStreamParser(options: EventStreamParserOptions): Even
         break
       case 'retry':
         if (/^\d+$/.test(value)) {
-          retry = Number(value)
+          retry = Math.min(Number(value), Number.MAX_SAFE_INTEGER)
           options.onRetry?.(retry)
         }
         break

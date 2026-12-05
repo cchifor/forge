@@ -6,10 +6,10 @@
  *
  * It declares no `Register` augmentation: the application's `query-client.ts`
  * declares `queryMeta`, and a second declaration would not type-check. Put it
- * in the shared query factory, not at one call site: `meta` belongs to the
- * cache entry, and every observer of the key shares it.
+ * in the shared query factory so each observer receives the declaration. The
+ * bridge reads observer options; an imperative fetch can replace cache meta.
  */
-import { computed, isRef, unref } from 'vue'
+import { computed, isReactive, isRef, unref } from 'vue'
 
 /** What a consumer follows. */
 export interface LiveDeclaration {
@@ -30,24 +30,29 @@ function merge(meta: unknown, live: LiveDeclaration): Record<string, unknown> {
   return { ...((meta as Meta) ?? {}), live }
 }
 
-/**
- * The query options with `live` in their `meta`, of the same type. Options may
- * be a plain object (refs inside are kept), a getter, or a ref; `meta` may
- * itself be a ref.
- */
-export function liveQuery<T>(options: T, live: LiveDeclaration): T {
-  if (typeof options === 'function') {
-    const getter = options as () => unknown
-    return (() => liveQuery(getter(), live)) as T
-  }
-  if (isRef(options)) {
-    return computed(() => liveQuery(options.value, live)) as T
-  }
+function mergeOptions<T>(options: T, live: LiveDeclaration): T {
   const meta = (options as { meta?: unknown }).meta
   return {
     ...options,
     meta: isRef(meta) ? computed(() => merge(unref(meta), live)) : merge(meta, live),
-  } as T
+  }
+}
+
+/**
+ * The query options with `live` in their `meta`, of the same type. Options may
+ * be a plain object (refs inside are kept), a reactive object, a getter, or a
+ * ref; `meta` may itself be a ref. Reactive objects return computed options.
+ */
+export function liveQuery<T>(options: T, live: LiveDeclaration): T {
+  if (typeof options === 'function') {
+    const getter = options as () => unknown
+    return (() => mergeOptions(getter(), live)) as T
+  }
+  if (isRef(options)) {
+    return computed(() => mergeOptions(options.value, live)) as T
+  }
+  if (isReactive(options)) return computed(() => mergeOptions(options, live)) as T
+  return mergeOptions(options, live)
 }
 
 /** The declaration in a `meta`, if it holds a valid one. */

@@ -105,3 +105,8 @@ describe('createEventStreamParser', () => {
     expect((error as EventStreamLimitError).limit).toBe('event')
   })
 })
+
+it.each(['', '\n'])('bounds empty data entries, with terminator %j', (ending) => {
+  const { parser } = collect({ maxEventLength: 10 })
+  expect(() => parser.push(bytes('data:\n'.repeat(11) + ending))).toThrow(/event of 11/)
+})

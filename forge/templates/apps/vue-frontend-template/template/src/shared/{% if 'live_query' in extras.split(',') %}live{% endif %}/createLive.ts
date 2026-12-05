@@ -30,6 +30,7 @@ import { effectScope, getCurrentScope, onScopeDispose, watch, type Ref } from 'v
 
 import type { EventStreamMessage } from '@/shared/composables/eventStreamParser'
 import {
+  clampStreamDelay,
   openEventStream,
   type EventStreamError,
   type EventStreamFailure,
@@ -37,7 +38,7 @@ import {
   type ReconnectPolicy,
 } from '@/shared/composables/openEventStream'
 
-import { createBridge, type ReadCause } from './bridge'
+import { createBridge, type Bridge, type ReadCause } from './bridge'
 import { LIVE_PROTOCOL_VERSION, parseFrame } from './protocol'
 import { setLiveStatus, useLiveStatus, type LiveState, type LiveStatus } from './useLiveStatus'
 
@@ -72,6 +73,8 @@ export interface CreateLiveOptions {
 }
 
 export interface Live {
+  /** Register a store against this live instance and its current scope. */
+  registerRefresher: Bridge['registerRefresher']
   readonly status: Readonly<Ref<LiveStatus>>
   /** Close the stream and drop pending reads for good. */
   stop(): void
@@ -187,7 +190,7 @@ export function createLive(options: CreateLiveOptions): Live {
               setState('stopped')
               return
             }
-            source?.setIdleTimeout(frame.heartbeat_s * 2000)
+            source?.setIdleTimeout(clampStreamDelay(frame.heartbeat_s * 2000))
             setState('live', frame.topics)
             bridge.reconcile('hello')
             return
@@ -203,7 +206,7 @@ export function createLive(options: CreateLiveOptions): Live {
           case 'bye':
             telemetry({ kind: 'reconnect', cause: 'bye' })
             setState('reconnecting')
-            source?.reconnect(frame.retry_ms)
+            source?.reconnect(clampStreamDelay(frame.retry_ms, options.reconnect?.capMs ?? 30_000))
             return
         }
       },
@@ -213,7 +216,7 @@ export function createLive(options: CreateLiveOptions): Live {
   const scope = effectScope(true)
   scope.run(() => {
     watch(
-      () => [options.enabled?.() ?? true, hashKey(options.scope())] as const,
+      [() => options.enabled?.() ?? true, () => hashKey(options.scope())],
       ([on]) => {
         generation += 1
         bridge.reset()
@@ -241,5 +244,5 @@ export function createLive(options: CreateLiveOptions): Live {
 
   if (getCurrentScope()) onScopeDispose(stop)
 
-  return { status: useLiveStatus(), stop }
+  return { status: useLiveStatus(), registerRefresher: bridge.registerRefresher, stop }
 }

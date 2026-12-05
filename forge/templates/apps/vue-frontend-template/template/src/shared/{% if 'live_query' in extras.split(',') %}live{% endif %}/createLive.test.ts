@@ -182,8 +182,8 @@ describe('createLive', () => {
   it('refreshes a store registered with useLiveRefresh until its scope stops', async () => {
     const refresh = vi.fn()
     const scope = effectScope()
-    scope.run(() => useLiveRefresh({ topics: ['orders'], refresh }))
-    start()
+    const instance = start()
+    scope.run(() => useLiveRefresh({ live: instance, topics: ['orders'], refresh }))
     fake.hint('orders')
     await vi.advanceTimersByTimeAsync(250)
     expect(refresh).toHaveBeenCalledTimes(1)
@@ -191,7 +191,7 @@ describe('createLive', () => {
     fake.hint('orders')
     await vi.advanceTimersByTimeAsync(10_000)
     expect(refresh).toHaveBeenCalledTimes(1)
-    const stop = useLiveRefresh({ topics: ['orders'], refresh })
+    const stop = useLiveRefresh({ live: instance, topics: ['orders'], refresh })
     fake.hint('orders')
     await vi.advanceTimersByTimeAsync(250)
     expect(refresh).toHaveBeenCalledTimes(2)
@@ -247,4 +247,57 @@ describe('createLive', () => {
     expect(fetchMock.mock.calls[0]![1].headers).toMatchObject({ 'X-Tenant': 'a', Accept: 'text/event-stream' })
     expect(status.value).toEqual({ state: 'live', topics: ['orders'] })
   })
+})
+
+it('reconnects only when enabled or the scope value changes', async () => {
+  const settings = ref({ on: true, tenant: 'a' })
+  start({ enabled: () => settings.value.on, scope: () => ['app', settings.value.tenant] })
+  expect(fake.connects).toBe(1)
+  settings.value = { on: true, tenant: 'a' }
+  await nextTick()
+  expect(fake.connects).toBe(1)
+  settings.value = { on: true, tenant: 'b' }
+  await nextTick()
+  expect(fake.connects).toBe(2)
+  settings.value.on = false
+  await nextTick()
+  expect(fake.connected).toBe(false)
+})
+
+it.each([['0', 500], ['4294967296', 30_000], ['9'.repeat(400), null]] as const)(
+  'bounds or rejects a bye delay of %s', (retry, expected) => {
+    const reconnect = vi.fn()
+    let source!: LiveSourceOptions
+    setLiveSourceFactory((options) => {
+      source = options
+      return { reconnect, close() {}, setIdleTimeout() {} }
+    })
+    start()
+    source.onMessage({ id: '', event: 'bye', data: `{"reason":"rotate","retry_ms":${retry}}` })
+    if (expected === null) expect(reconnect).not.toHaveBeenCalled()
+    else expect(reconnect).toHaveBeenCalledWith(expected)
+  },
+)
+
+it.each([[0.00001, 500], [Number.MAX_VALUE, 600_000]])('bounds the heartbeat watchdog for %s seconds', (heartbeat, expected) => {
+  start()
+  fake.hello([], { heartbeat_s: heartbeat })
+  expect(fake.idleTimeoutMs).toBe(expected)
+})
+
+it('retains a useLiveRefresh registration only for its original tenant', async () => {
+  const instance = start()
+  const refresh = vi.fn()
+  const stop = useLiveRefresh({ live: instance, topics: ['orders'], refresh })
+  vendor.value = 'b'
+  await nextTick()
+  fake.hint('orders')
+  await vi.advanceTimersByTimeAsync(250)
+  expect(refresh).not.toHaveBeenCalled()
+  vendor.value = 'a'
+  await nextTick()
+  fake.hint('orders')
+  await vi.advanceTimersByTimeAsync(250)
+  expect(refresh).toHaveBeenCalledTimes(1)
+  stop()
 })
