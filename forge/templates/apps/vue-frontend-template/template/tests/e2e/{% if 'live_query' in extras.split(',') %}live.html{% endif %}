@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>live_query fixture</title>
+  </head>
+  <body>
+    <!-- The live_query browser fixture (live.spec.ts): the dev server serves it beside the app. -->
+    <script type="module" src="./live-fixture.ts"></script>
+  </body>
+</html>
