@@ -12,7 +12,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   status and `Content-Type` check before anything is parsed, an idle watchdog, unbounded full-jitter reconnects with a
   cap (`retry:`, `Retry-After`, `online`), a visible-tab-only mode, and headers from a function called on each
   connect. A 401 or 403 backs off and calls no session endpoint. The idle watchdog also bounds connection setup.
-  Server delays (`retry:`, `Retry-After`, `bye`, the heartbeat's watchdog) are bounded to 500 ms–10 min; nonzero idle
+  Server delays (`retry:`, `Retry-After`, `bye`, the heartbeat's watchdog) are bounded to 500 ms–10 min, and a `gap`'s
+  spread to 0–10 min; nonzero idle
   timeouts and `reconnect(0)` are raised to 500 ms. The last `retry:` persists across connections as a floor under
   the jittered backoff. A floor is capped before the jitter is added, so the spread survives at the ceiling: `retry:`
   waits at most twice the policy cap, `Retry-After` at most 10 min plus that cap (60 s and 10 min 30 s by default),

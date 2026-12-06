@@ -31,6 +31,14 @@ import {
   type ReconnectPolicy,
 } from './openEventStream'
 
+/**
+ * `'error'`: the last attempt failed and a retry may follow. On
+ * fetch-event-source it stays after the retry budget is spent. On forge's
+ * transport it also marks a scheduled reconnect (`waiting`). With `reconnect`
+ * that transport retries without a budget, so `'error'` passes once a
+ * connection opens. A tab hidden under `visibleOnly` reads `'closed'` until
+ * the stream resumes.
+ */
 export type StreamConnection = 'connecting' | 'open' | 'closed' | 'error'
 
 export interface UseEventStreamOptions {

@@ -717,8 +717,8 @@
       "sha256": "d8b8e761ad1d600e"
     },
     "apps/frontend/src/shared/composables/useEventStream.ts": {
-      "size": 6986,
-      "sha256": "29d2cd0133bc3d2c"
+      "size": 7384,
+      "sha256": "aec1879515c2ff07"
     },
     "apps/frontend/src/shared/composables/usePageHeader.test.ts": {
       "size": 2118,

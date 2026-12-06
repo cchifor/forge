@@ -42,6 +42,11 @@ import { createBridge, type Bridge, type ReadCause } from './bridge'
 import { LIVE_PROTOCOL_VERSION, parseFrame } from './protocol'
 import { setLiveStatus, useLiveStatus, type LiveState, type LiveStatus } from './useLiveStatus'
 
+// A gap's spread is a server-supplied delay too. Zero stays zero (read at
+// once); above 10 min it is held to 10 min, well under the native 2^31 - 1 ms
+// timer limit, past which a browser fires every reconciling read at once.
+const MAX_GAP_SPREAD_MS = 600_000
+
 export type LiveTelemetryEvent =
   | { kind: 'state'; state: LiveState }
   | { kind: 'reconnect'; cause: EventStreamFailure | 'bye' }
@@ -203,7 +208,7 @@ export function createLive(options: CreateLiveOptions): Live {
             setLiveStatus({ topics: frame.topics })
             return
           case 'gap':
-            bridge.reconcile('gap', frame.spread_ms)
+            bridge.reconcile('gap', Math.min(frame.spread_ms, MAX_GAP_SPREAD_MS))
             return
           case 'bye':
             telemetry({ kind: 'reconnect', cause: 'bye' })

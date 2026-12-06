@@ -179,6 +179,26 @@ describe('createLive', () => {
     unsubscribe()
   })
 
+  it('holds a gap spread to 10 min, so a spread past the timer limit still spreads the reads', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    const queryFn = vi.fn(async () => 'data')
+    const observer = new QueryObserver(
+      client,
+      liveQuery({ queryKey: ['app', 'a', 'r'], queryFn } as QueryObserverOptions, { topics: ['t'], reconcile: true }),
+    )
+    const unsubscribe = observer.subscribe(() => {})
+    start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(queryFn).toHaveBeenCalledTimes(1)
+    fake.gap(2 ** 32)
+    await vi.advanceTimersByTimeAsync(299_999)
+    expect(queryFn).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(queryFn).toHaveBeenCalledTimes(2)
+    expect(telemetry).toContainEqual({ kind: 'read', cause: 'gap' })
+    unsubscribe()
+  })
+
   it('refreshes a store registered with useLiveRefresh until its scope stops', async () => {
     const refresh = vi.fn()
     const scope = effectScope()
