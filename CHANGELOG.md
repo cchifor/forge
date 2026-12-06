@@ -58,6 +58,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   `needless_bool` asks for (the toolchain lints with `-D warnings`).
 - The `rust_ports` matrix scenario adds `async.task_queue`, so the apalis worker binary is built and linted too.
 
+### Chat apps: a DOMPurify without the template-expression bypass
+
+- A Vue or Svelte frontend with the AI chat requires `dompurify` `^3.5.0` (Vue allowed `^3.4.17`, Svelte `^3.4.16`):
+  3.5.0 is the first release fixed for GHSA-hrxw-jjj6-2g2j (high, `< 3.5.0`) and GHSA-qm7q-q8h9-jg8q (`< 3.4.18`), a
+  `SAFE_FOR_TEMPLATES` bypass. A lockfile resolved before could keep a vulnerable version; the new floor makes the
+  next install move. Apps without the chat do not depend on `dompurify` and are unchanged.
+- The canvas packages (`packages/canvas-vue`, `packages/canvas-svelte`), whose `Report` components sanitise with
+  DOMPurify, declare `^3.5.0` too (they declared `^3.4.17`), so their floors match the templates' and a later publish
+  does not ship the old range. Their workspace lockfile already resolves 3.5.1.
+
 ### The app shell's page, footer, Escape and folded sub-menus
 
 - `header-sidebar` shell, additions off by default: `header.close: false` drops the Close button beside a narrow

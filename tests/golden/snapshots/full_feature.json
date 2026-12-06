@@ -109,8 +109,8 @@
       "sha256": "42a1a249ee3641ff"
     },
     "apps/frontend/package.json": {
-      "size": 2433,
-      "sha256": "66c59ce65fd2fdc0"
+      "size": 2432,
+      "sha256": "a4824c5bfe786c90"
     },
     "apps/frontend/playwright.quality.config.ts": {
       "size": 385,
