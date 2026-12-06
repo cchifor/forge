@@ -1,0 +1,455 @@
+/**
+ * forge's event-stream transport, for a stream that lives as long as the
+ * application: `fetch` with an abort signal, the bounded parser of
+ * `eventStreamParser.ts`, a response check, an idle watchdog, reconnects with
+ * full-jitter backoff, and an optional pause while the tab is hidden.
+ *
+ * - **Open.** A response counts as a stream only with a 2xx status, a
+ *   `text/event-stream` content type and a body. Anything else (a sign-in page,
+ *   an error page, a proxy's answer) is a failure, never parsed.
+ * - **Reconnect.** With `reconnect: { schedule }` the delays are taken in turn
+ *   and the stream stops after the last (state `error`); a stream that stays
+ *   open 60 s restores the schedule, and one that ends sooner, even cleanly,
+ *   spends a delay. With a `ReconnectPolicy` there is no budget: the n-th failure
+ *   in a row waits a random time up to `min(capMs, baseMs × 2^n)`, and the count
+ *   resets once a stream has stayed open `resetAfterMs`. A stream the server
+ *   interrupts keeps its last `retry:` as a capped floor plus jitter (at most
+ *   twice the policy cap). `Retry-After` caps its floor at 10 minutes, then adds
+ *   jitter up to the policy cap. Capping the floor preserves the random spread.
+ *   Going back `online` reconnects within `onlineJitterMs`, but never before the
+ *   floor of a `retry:`, `Retry-After` or `reconnect(delayMs)` wait ends.
+ * - **401 and 403.** They back off like any failure. The transport never
+ *   calls a session endpoint, never refreshes a token and never signs anyone
+ *   out: the application's own requests stay the only path that does.
+ * - **Idle.** The watchdog covers connection setup too. With `idleTimeoutMs`,
+ *   a stream that delivers no byte (a keepalive comment counts) for that long
+ *   is closed and reconnected. Nonzero idle timeouts and `reconnect(0)` are
+ *   raised to the 500 ms floor by `clampStreamDelay`; an omitted reconnect
+ *   delay connects immediately, and a zero idle timeout disables the watchdog.
+ * - **Hidden tab.** With `visibleOnly`, the stream closes after the tab stays
+ *   hidden `hiddenDelayMs` and opens again when it is visible, after the rest of
+ *   a `retry:`, `Retry-After` or `reconnect(delayMs)` floor it interrupted. A
+ *   fixed schedule goes on where it was, and a stream stopped after it (`error`)
+ *   stays stopped until the caller reconnects.
+ */
+import {
+  createEventStreamParser,
+  EventStreamLimitError,
+  type EventStreamMessage,
+} from './eventStreamParser'
+
+/**
+ * `connecting` a request is under way; `open` the stream is delivering;
+ * `waiting` a reconnect is scheduled; `paused` the tab is hidden (`visibleOnly`);
+ * `closed` closed by `close()`; `error` stopped after the schedule's last delay.
+ */
+export type EventStreamState = 'connecting' | 'open' | 'waiting' | 'paused' | 'closed' | 'error'
+
+export type EventStreamFailure =
+  | 'network'
+  | 'http'
+  | 'unauthorized'
+  | 'content-type'
+  | 'limit'
+  | 'idle'
+  | 'headers'
+  | 'ended'
+
+export interface EventStreamError {
+  kind: EventStreamFailure
+  /** The response status, for `http`, `unauthorized` and `content-type`. */
+  status?: number
+  cause?: unknown
+}
+
+/** Unbounded reconnects with full-jitter exponential backoff. */
+export interface ReconnectPolicy {
+  /** Ceiling of the first delay. Default 1 000 ms. */
+  baseMs?: number
+  /** Ceiling of backoff and the retry floor separately. Default 30 000 ms. */
+  capMs?: number
+  /** A stream open this long resets the backoff. Default 60 000 ms. */
+  resetAfterMs?: number
+  /** The reconnect after going back online waits up to this long. Default 3 000 ms. */
+  onlineJitterMs?: number
+}
+
+/** Today's `useEventStream` behaviour: these delays in turn, then stop. A stream open 60 s restores them. */
+export interface ReconnectSchedule {
+  schedule: readonly number[]
+}
+
+export type EventStreamHeaders =
+  | Record<string, string>
+  | (() => Record<string, string> | Promise<Record<string, string>>)
+
+export interface OpenEventStreamOptions {
+  url: string
+  onMessage: (message: EventStreamMessage) => void
+  /** Request headers, or a function called on every connect. */
+  headers?: EventStreamHeaders
+  /** Sent as `Last-Event-ID` on the first connect; later connects send the last id received. */
+  initialLastEventId?: string
+  /** Cursor after every completed block, including id-only blocks and empty resets. */
+  onLastEventId?: (id: string) => void
+  /** Default: `{ schedule: [2000, 5000, 10000] }`, `useEventStream`'s budget. */
+  reconnect?: ReconnectPolicy | ReconnectSchedule
+  /** Close while the tab is hidden: `true` after 30 s, or after `hiddenDelayMs`. */
+  visibleOnly?: boolean | { hiddenDelayMs: number }
+  /** Bound connection setup and stream silence. 0 or unset: no watchdog. */
+  idleTimeoutMs?: number
+  maxLineLength?: number
+  maxEventLength?: number
+  /** Default `same-origin`. */
+  credentials?: RequestCredentials
+  onStateChange?: (state: EventStreamState) => void
+  /** Each failure, before its reconnect is scheduled (or the stream stops). */
+  onError?: (error: EventStreamError) => void
+}
+
+export interface EventStreamHandle {
+  readonly state: EventStreamState
+  readonly lastEventId: string
+  /**
+   * Drop the connection; omitted delay means now, supplied delays (even 0) have a 500 ms floor.
+   * Neither `online` nor a return to the tab connects before a supplied delay ends.
+   */
+  reconnect(delayMs?: number): void
+  /** Change the idle watchdog, for example to twice the server's announced heartbeat. */
+  setIdleTimeout(ms: number): void
+  /** Close for good: abort the request, clear every timer and listener. */
+  close(): void
+}
+
+const DEFAULT_SCHEDULE: readonly number[] = [2000, 5000, 10000]
+const DEFAULT_HIDDEN_DELAY_MS = 30_000
+const DEFAULT_RESET_AFTER_MS = 60_000
+// Server-controlled delays must stay well below the native 2^31 - 1 ms limit.
+// Reconnects and heartbeat watchdogs use 500 ms..10 min; retry/bye additionally
+// respect the policy cap. Zero supplied by a server must never cause a tight loop.
+const MAX_SERVER_DELAY_MS = 600_000
+export function clampStreamDelay(ms: number, capMs = MAX_SERVER_DELAY_MS): number {
+  const cap = Math.min(Math.max(Number.isNaN(capMs) ? MAX_SERVER_DELAY_MS : capMs, 500), MAX_SERVER_DELAY_MS)
+  return Math.min(Math.max(Number.isNaN(ms) ? 500 : ms, 500), cap)
+}
+
+/** `Retry-After` in milliseconds (seconds or an HTTP date), or undefined. */
+export function parseRetryAfter(value: string | null, now = Date.now()): number | undefined {
+  if (!value) return undefined
+  const trimmed = value.trim()
+  if (/^\d+$/.test(trimmed)) return clampStreamDelay(Number(trimmed) * 1000)
+  const date = Date.parse(trimmed)
+  if (Number.isNaN(date)) return undefined
+  return clampStreamDelay(date - now)
+}
+
+function isEventStream(response: Response): boolean {
+  const type = response.headers.get('content-type') ?? ''
+  return type.split(';', 1)[0]!.trim().toLowerCase() === 'text/event-stream'
+}
+
+function hasHeader(headers: Record<string, string>, name: string): boolean {
+  const lower = name.toLowerCase()
+  return Object.keys(headers).some((key) => key.toLowerCase() === lower)
+}
+
+const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
+
+export function openEventStream(options: OpenEventStreamOptions): EventStreamHandle {
+  const policy = options.reconnect ?? { schedule: DEFAULT_SCHEDULE }
+  const schedule = 'schedule' in policy ? policy.schedule : null
+  const jitter = 'schedule' in policy ? null : policy
+  const retryCap = clampStreamDelay(jitter ? (jitter.capMs ?? 30_000) : MAX_SERVER_DELAY_MS)
+  // Either way, a stream must stay open this long to restore the budget: one
+  // that ends sooner, even cleanly, counts as a failure.
+  const resetAfterMs = jitter?.resetAfterMs ?? DEFAULT_RESET_AFTER_MS
+  const hiddenDelayMs =
+    options.visibleOnly === undefined || options.visibleOnly === false
+      ? null
+      : options.visibleOnly === true
+        ? DEFAULT_HIDDEN_DELAY_MS
+        : options.visibleOnly.hiddenDelayMs
+
+  let state: EventStreamState = 'connecting'
+  let lastEventId = options.initialLastEventId ?? ''
+  let idleTimeoutMs = options.idleTimeoutMs ? clampStreamDelay(options.idleTimeoutMs) : 0
+  let failures = 0
+  let serverRetryMs: number | undefined
+  let retryAfterMs: number | undefined
+  // When the floor of the pending wait (`retry:`, `Retry-After` or a delay given
+  // to reconnect()) ends, or 0: neither `online` nor a return to the tab connects before it.
+  let floorDueAt = 0
+  // Each connection attempt has its own token: a late continuation of an
+  // aborted attempt sees a newer token and stops.
+  let attempt = 0
+  let controller: AbortController | null = null
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let idleTimer: ReturnType<typeof setTimeout> | null = null
+  let hiddenTimer: ReturnType<typeof setTimeout> | null = null
+  let healthyTimer: ReturnType<typeof setTimeout> | null = null
+  let disposed = false
+
+  const setState = (next: EventStreamState) => {
+    if (state === next) return
+    state = next
+    options.onStateChange?.(next)
+  }
+
+  const clear = (timer: ReturnType<typeof setTimeout> | null) => {
+    if (timer !== null) clearTimeout(timer)
+    return null
+  }
+
+  const abortAttempt = () => {
+    attempt += 1
+    idleTimer = clear(idleTimer)
+    healthyTimer = clear(healthyTimer)
+    controller?.abort()
+    controller = null
+  }
+
+  const current = (token: number) => !disposed && token === attempt
+
+  const armIdle = (token: number) => {
+    if (!current(token)) return
+    idleTimer = clear(idleTimer)
+    if (idleTimeoutMs > 0) {
+      idleTimer = setTimeout(() => {
+        if (token === attempt) fail(token, { kind: 'idle' })
+      }, idleTimeoutMs)
+    }
+  }
+
+  const backoff = (): number | null => {
+    if (schedule) {
+      const delay = schedule[failures]
+      failures += 1
+      return delay ?? null
+    }
+    const base = jitter!.baseMs ?? 1000
+    const cap = jitter!.capMs ?? 30_000
+    const ceiling = Math.min(cap, base * 2 ** Math.min(failures, 30))
+    failures += 1
+    return Math.random() * ceiling
+  }
+
+  const scheduleConnect = (delay: number) => {
+    reconnectTimer = clear(reconnectTimer)
+    const token = attempt
+    setState('waiting')
+    if (!current(token)) return
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null
+      connect()
+    }, delay)
+  }
+
+  const fail = (token: number, error: EventStreamError) => {
+    if (disposed || token !== attempt) return
+    abortAttempt()
+    const next = attempt
+    const retryAfter = retryAfterMs
+    retryAfterMs = undefined
+    options.onError?.(error)
+    if (!current(next) || state === 'paused') return
+    const delay = backoff()
+    if (delay === null) {
+      setState('error')
+      return
+    }
+    const floor = Math.max(serverRetryMs ?? 0, retryAfter ?? 0)
+    const cap = retryAfter === undefined ? retryCap : MAX_SERVER_DELAY_MS
+    const held = floor ? Math.min(floor, cap) : 0
+    floorDueAt = held ? Date.now() + held : 0
+    scheduleConnect(held ? held + Math.min(delay, retryCap) : delay)
+  }
+
+  const resolveHeaders = async (): Promise<Record<string, string>> => {
+    const supplied = typeof options.headers === 'function' ? await options.headers() : options.headers
+    const headers: Record<string, string> = { ...(supplied ?? {}) }
+    if (!hasHeader(headers, 'accept')) headers.Accept = 'text/event-stream'
+    if (lastEventId) headers['Last-Event-ID'] = lastEventId
+    return headers
+  }
+
+  const read = async (token: number, response: Response, signal: AbortSignal) => {
+    const parser = createEventStreamParser({
+      initialLastEventId: lastEventId,
+      maxLineLength: options.maxLineLength,
+      maxEventLength: options.maxEventLength,
+      onRetry: (ms) => {
+        if (current(token)) serverRetryMs = clampStreamDelay(ms, retryCap)
+      },
+      onLastEventId: (id) => {
+        if (!current(token)) return
+        lastEventId = id
+        options.onLastEventId?.(id)
+      },
+      onMessage: (message) => {
+        if (!current(token)) return
+        try {
+          options.onMessage(message)
+        } catch (err) {
+          console.warn('event-stream onMessage threw', err)
+        }
+      },
+    })
+    const reader = response.body!.getReader()
+    signal.addEventListener('abort', () => void reader.cancel().catch(() => {}), { once: true })
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (token !== attempt) return
+        if (done) {
+          parser.end()
+          fail(token, { kind: 'ended' })
+          return
+        }
+        armIdle(token)
+        parser.push(value)
+        if (!current(token)) return
+      }
+    } catch (err) {
+      if (token !== attempt) return
+      fail(token, { kind: err instanceof EventStreamLimitError ? 'limit' : 'network', cause: err })
+    }
+  }
+
+  const connect = async () => {
+    if (disposed) return
+    reconnectTimer = clear(reconnectTimer)
+    floorDueAt = 0
+    abortAttempt()
+    const token = attempt
+    controller = new AbortController()
+    const signal = controller.signal
+    setState('connecting')
+    if (!current(token)) return
+    armIdle(token)
+    let headers: Record<string, string>
+    try {
+      headers = await resolveHeaders()
+    } catch (err) {
+      fail(token, { kind: 'headers', cause: err })
+      return
+    }
+    if (token !== attempt) return
+    let response: Response
+    try {
+      response = await fetch(options.url, {
+        method: 'GET',
+        headers,
+        credentials: options.credentials ?? 'same-origin',
+        cache: 'no-store',
+        signal,
+      })
+    } catch (err) {
+      fail(token, { kind: 'network', cause: err })
+      return
+    }
+    if (token !== attempt) return
+    if (!response.ok || !isEventStream(response) || !response.body) {
+      retryAfterMs = parseRetryAfter(response.headers.get('retry-after'))
+      void response.body?.cancel().catch(() => {})
+      const status = response.status
+      const kind: EventStreamFailure =
+        status === 401 || status === 403 ? 'unauthorized' : response.ok ? 'content-type' : 'http'
+      fail(token, { kind, status })
+      return
+    }
+    idleTimer = clear(idleTimer)
+    setState('open')
+    if (!current(token)) {
+      void response.body.cancel().catch(() => {})
+      return
+    }
+    healthyTimer = setTimeout(() => {
+      if (token === attempt) failures = 0
+    }, resetAfterMs)
+    armIdle(token)
+    void read(token, response, signal)
+  }
+
+  const pauseWhenHidden = () => {
+    if (hiddenDelayMs === null || hiddenTimer !== null || state === 'paused' || !isHidden()) return
+    hiddenTimer = setTimeout(() => {
+      hiddenTimer = null
+      // A spent schedule stays spent: only the caller's reconnect() leaves `error`.
+      if (!isHidden() || state === 'error') return
+      abortAttempt()
+      reconnectTimer = clear(reconnectTimer)
+      setState('paused')
+    }, hiddenDelayMs)
+  }
+
+  const onVisibility = () => {
+    if (disposed || hiddenDelayMs === null) return
+    if (isHidden()) {
+      pauseWhenHidden()
+      return
+    }
+    hiddenTimer = clear(hiddenTimer)
+    if (state === 'paused') {
+      // A fixed schedule goes on where it was: only a stream open 60 s restores it.
+      if (!schedule) failures = 0
+      const rest = floorDueAt - Date.now()
+      if (rest > 0) scheduleConnect(rest)
+      else void connect()
+    }
+  }
+
+  const onOnline = () => {
+    if (disposed || state !== 'waiting') return
+    const spread = jitter ? (jitter.onlineJitterMs ?? 3000) : 0
+    scheduleConnect(Math.max(floorDueAt - Date.now(), Math.random() * spread))
+  }
+
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+  if (typeof window !== 'undefined') window.addEventListener('online', onOnline)
+
+  if (hiddenDelayMs !== null && isHidden()) {
+    // Opened in a hidden tab: wait until it is visible.
+    state = 'paused'
+    options.onStateChange?.('paused')
+  } else {
+    void connect()
+  }
+
+  return {
+    get state() {
+      return state
+    },
+    get lastEventId() {
+      return lastEventId
+    },
+    reconnect(delayMs) {
+      // A paused stream connects when the tab is visible again, with fresh headers.
+      if (disposed || state === 'paused') return
+      abortAttempt()
+      failures = 0
+      floorDueAt = 0
+      if (delayMs !== undefined) {
+        // A requested delay (a `bye`'s) is a floor too: `online` and a tab return wait it out.
+        const delay = clampStreamDelay(delayMs, retryCap)
+        floorDueAt = Date.now() + delay
+        scheduleConnect(delay)
+      } else void connect()
+      // From `error` in a hidden tab, too, the stream closes after the hidden delay.
+      pauseWhenHidden()
+    },
+    setIdleTimeout(ms) {
+      idleTimeoutMs = ms === 0 ? 0 : clampStreamDelay(ms)
+      if (state === 'open') armIdle(attempt)
+    },
+    close() {
+      if (disposed) return
+      disposed = true
+      abortAttempt()
+      reconnectTimer = clear(reconnectTimer)
+      hiddenTimer = clear(hiddenTimer)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+      if (typeof window !== 'undefined') window.removeEventListener('online', onOnline)
+      setState('closed')
+    },
+  }
+}

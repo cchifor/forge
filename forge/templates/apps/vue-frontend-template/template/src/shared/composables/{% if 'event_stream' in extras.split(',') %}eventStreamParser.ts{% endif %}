@@ -1,0 +1,177 @@
+/**
+ * An incremental `text/event-stream` parser with bounded lines and events.
+ *
+ * It follows the WHATWG event-stream interpretation: UTF-8 decoding across
+ * chunk boundaries (a leading byte-order mark is dropped), CRLF, LF and CR line
+ * endings (a CRLF split across two chunks counts once), comments, the `event`,
+ * `data`, `id` and `retry` fields, and dispatch on an empty line. An event
+ * without data is not dispatched, and an event the stream ends in the middle
+ * of is discarded.
+ *
+ * Unlike a parser that buffers whatever arrives, it refuses a line longer than
+ * `maxLineLength` or an event longer than `maxEventLength` (both in UTF-16 code
+ * units, which equal bytes for ASCII) by throwing an `EventStreamLimitError`: a
+ * misbehaving server or proxy cannot grow the page's memory without bound.
+ */
+
+/** One dispatched event, in the shape `@microsoft/fetch-event-source` gives too. */
+export interface EventStreamMessage {
+  /** The last event id the stream set, carried over from earlier events ('' if none). */
+  id: string
+  /** The `event` field, '' when the event named none. */
+  event: string
+  data: string
+  /** The `retry` field, when this event carried one. */
+  retry?: number
+}
+
+export interface EventStreamParserOptions {
+  onMessage: (message: EventStreamMessage) => void
+  /** A valid `retry` field: the reconnection delay, in milliseconds, the server asks for. */
+  onRetry?: (ms: number) => void
+  /** Cursor after every completed block, including id-only blocks and empty resets. */
+  onLastEventId?: (id: string) => void
+  /** The last event id to start from (`Last-Event-ID` of the request). */
+  initialLastEventId?: string
+  /** Longest line accepted, in UTF-16 code units. Default 65 536. */
+  maxLineLength?: number
+  /** Longest event accepted (field values plus each data newline), in UTF-16 code units. Default 262 144. */
+  maxEventLength?: number
+}
+
+export interface EventStreamParser {
+  /** Feed the next chunk of the response body. Throws an `EventStreamLimitError` past a bound. */
+  push(chunk: Uint8Array): void
+  /** The body ended: an event without its closing empty line is discarded. */
+  end(): void
+  /** The last event id seen, for the next request's `Last-Event-ID`. */
+  readonly lastEventId: string
+}
+
+export class EventStreamLimitError extends Error {
+  constructor(
+    readonly limit: 'line' | 'event',
+    readonly length: number,
+  ) {
+    super(`event-stream ${limit} of ${length} code units exceeds its bound`)
+    this.name = 'EventStreamLimitError'
+  }
+}
+
+export const DEFAULT_MAX_LINE_LENGTH = 65_536
+export const DEFAULT_MAX_EVENT_LENGTH = 262_144
+
+const LF = 10
+const CR = 13
+
+export function createEventStreamParser(options: EventStreamParserOptions): EventStreamParser {
+  const maxLine = options.maxLineLength ?? DEFAULT_MAX_LINE_LENGTH
+  const maxEvent = options.maxEventLength ?? DEFAULT_MAX_EVENT_LENGTH
+  const decoder = new TextDecoder('utf-8')
+  let pending = ''
+  let skipLineFeed = false
+  let lastEventId = options.initialLastEventId ?? ''
+  let data: string[] = []
+  let eventType = ''
+  let retry: number | undefined
+  let eventLength = 0
+
+  const reset = () => {
+    data = []
+    eventType = ''
+    retry = undefined
+    eventLength = 0
+  }
+
+  const dispatch = () => {
+    options.onLastEventId?.(lastEventId)
+    if (data.length === 0) {
+      reset()
+      return
+    }
+    const message: EventStreamMessage = { id: lastEventId, event: eventType, data: data.join('\n') }
+    if (retry !== undefined) message.retry = retry
+    reset()
+    options.onMessage(message)
+  }
+
+  const field = (name: string, value: string) => {
+    // Every data entry retains a newline, even when its value is empty.
+    // This also bounds the number of buffered entries by maxEvent.
+    eventLength += value.length + (name === 'data' ? 1 : 0)
+    if (eventLength > maxEvent) throw new EventStreamLimitError('event', eventLength)
+    switch (name) {
+      case 'data':
+        data.push(value)
+        break
+      case 'event':
+        eventType = value
+        break
+      case 'id':
+        // An id holding NULL is ignored, as the standard says.
+        if (!value.includes('\0')) lastEventId = value
+        break
+      case 'retry':
+        if (/^\d+$/.test(value)) {
+          retry = Math.min(Number(value), Number.MAX_SAFE_INTEGER)
+          options.onRetry?.(retry)
+        }
+        break
+      default:
+      // Unknown fields are ignored.
+    }
+  }
+
+  const line = (text: string) => {
+    if (text.length > maxLine) throw new EventStreamLimitError('line', text.length)
+    if (text === '') {
+      dispatch()
+      return
+    }
+    if (text.charCodeAt(0) === 58 /* ':' */) return // a comment
+    const colon = text.indexOf(':')
+    if (colon === -1) {
+      field(text, '')
+      return
+    }
+    const value = text.charCodeAt(colon + 1) === 32 /* ' ' */ ? text.slice(colon + 2) : text.slice(colon + 1)
+    field(text.slice(0, colon), value)
+  }
+
+  const feed = (text: string) => {
+    let start = 0
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i)
+      if (skipLineFeed) {
+        skipLineFeed = false
+        if (code === LF) {
+          start = i + 1
+          continue
+        }
+      }
+      if (code === LF || code === CR) {
+        const complete = pending + text.slice(start, i)
+        pending = ''
+        line(complete)
+        skipLineFeed = code === CR
+        start = i + 1
+      }
+    }
+    pending += text.slice(start)
+    if (pending.length > maxLine) throw new EventStreamLimitError('line', pending.length)
+  }
+
+  return {
+    push(chunk) {
+      feed(decoder.decode(chunk, { stream: true }))
+    },
+    end() {
+      decoder.decode()
+      pending = ''
+      reset()
+    },
+    get lastEventId() {
+      return lastEventId
+    },
+  }
+}

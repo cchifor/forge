@@ -125,16 +125,21 @@ def check(
     extra_frontends: list[tuple[str, str]] | None = None,
     app_template: str | None = None,
     frontend_app_template: str | None = None,
+    extras: list[str] | None = None,
 ) -> dict:
     """Render the reference application for ``language`` and run its gates.
 
     ``extra_frontends`` adds further Vue apps beside the primary, as
     ``(name, ui_kit)`` pairs: each becomes its own quality subject.
     ``frontend_app_template`` ``app-shell`` renders the primary as
-    :data:`APP_SHELL_REFERENCE`.
+    :data:`APP_SHELL_REFERENCE`, with ``extras`` in place of its own when given.
     """
     frontend = language in {"vue", "svelte"}
     shell = APP_SHELL_REFERENCE if frontend_app_template == "app-shell" else {}
+    if extras is not None:
+        if not shell:
+            raise ValueError("--extras applies to --frontend-app-template app-shell only")
+        shell = {**shell, "extras": extras}
     if shell and not auth:
         # Without sign-in the not-found destination is a project route (a page extra), so
         # the generated tests cover the catch-all that shows it; with sign-in every system
@@ -250,6 +255,10 @@ if __name__ == "__main__":
         metavar="NAME[:KIT]",
         help="Add a Vue app beside the primary (repeatable); KIT defaults to shadcn.",
     )
+    parser.add_argument(
+        "--extras",
+        help="Comma-separated extras of the app-shell reference (default: home,profile,settings).",
+    )
     args = parser.parse_args()
     result = check(
         args.language,
@@ -263,6 +272,7 @@ if __name__ == "__main__":
         ],
         app_template=args.app_template,
         frontend_app_template=args.frontend_app_template,
+        extras=[e.strip() for e in args.extras.split(",")] if args.extras else None,
     )
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result["passed"] else 12)

@@ -5,6 +5,47 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased] — targeting 1.2.0
 
+### Vue: live queries — the `event_stream` transport and a `live_query` extra
+
+- `event_stream` gains forge's own transport, `openEventStream` (`src/shared/composables/openEventStream.ts`, with
+  its bounded event-stream parser in `eventStreamParser.ts`; no dependency added): `fetch` with an abort signal, a
+  status and `Content-Type` check before anything is parsed, an idle watchdog, unbounded full-jitter reconnects with a
+  cap (`retry:`, `Retry-After`, `online`), a visible-tab-only mode, and headers from a function called on each
+  connect. A 401 or 403 backs off and calls no session endpoint. The idle watchdog also bounds connection setup.
+  Server delays (`retry:`, `Retry-After`, `bye`, the heartbeat's watchdog) are bounded to 500 ms–10 min, and a `gap`'s
+  spread to 0–10 min; nonzero idle
+  timeouts and `reconnect(0)` are raised to 500 ms. The last `retry:` persists across connections as a floor under
+  the jittered backoff. A floor is capped before the jitter is added, so the spread survives at the ceiling: `retry:`
+  waits at most twice the policy cap, `Retry-After` at most 10 min plus that cap (60 s and 10 min 30 s by default),
+  and `Retry-After` is cleared before error callbacks can reconnect. Neither going back `online` nor a return to a
+  visible tab reconnects before such a floor, or a delay given to `reconnect()` (a `bye`'s), ends. With a fixed
+  schedule (`useEventStream`'s 2, 5 and 10 s), a stream restores the budget only after staying open 60 s, so a server
+  that answers and closes at once spends it and stops; a tab that hides and shows restores none of it. Every `data:`
+  line counts toward the event bound;
+  id-only blocks and empty `id:` resets update the reconnect cursor and, on this transport, `useEventStream`'s
+  `lastEventId`. `useEventStream` runs on it only when an option asks
+  for it (`reconnect`, `visibleOnly`, `idleTimeoutMs`, `maxLineLength`, `maxEventLength`, or `headers` as a
+  function); without them it keeps `@microsoft/fetch-event-source` and its 2, 5 and 10 s retries, unchanged
+  ([ADR-016](docs/architecture-decisions/ADR-016-a-live-query-extra-for-the-vue-template.md)).
+- New `live_query` extra (`app-shell`, needs `event_stream`): `src/shared/live/` with the version-1 protocol
+  (`hello`, `hint`, `status`, `gap`, `bye`), `createLive` (one stream per application, keyed by tenant scope),
+  `liveQuery(options, { topics, ids?, reconcile? })`, which merges `{ live }` into a query's `meta`, a bridge that
+  re-reads a matching query while it polls in a visible tab (debounced, at least 5 s apart, never cancelling a read;
+  a query with `reconcile: true` and no configured interval also re-reads on `hello` and `gap` and makes up a read
+  missed while hidden, considering only enabled observers and skipping catch-up only once a read started after the
+  hint, such as a focus read, has updated the data; a `setQueryData` write does not count).
+  If no enabled observer polls, any enabled observer's configured closed gate (literal `false` included) holds
+  reconciliation; an open poller permits reads by polling parity. `useLiveRefresh({ live, topics, refresh })` for
+  stores follows that instance's scope changes and drops old pending work, and runs one refresh at a time, across an
+  `enabled` toggle or a scope switch too; `useLiveStatus` and `installFakeLive`
+  serve telemetry and tests. Both extras only add files: nothing generated
+  imports them, and an `app-shell` render without them is unchanged.
+- **Changed, `crud-app`:** it renders every extra but `live_query`, so an update brings `openEventStream.ts`,
+  `eventStreamParser.ts` and their tests, and changes `useEventStream.ts` and its test; `useEventStream`'s defaults
+  are the same. The `extras` answer of a `crud-app` app is unchanged.
+- `scripts/check_generated_quality.py --extras` overrides the `app-shell` reference's extras; the generated-quality
+  workflow adds an `app-shell-live` lane with `event_stream` and `live_query`.
+
 ### Rust: building on Rust 1.100
 
 - A Rust service with `queue.backend=apalis` or `async.task_queue` moves to apalis 1.2 and apalis-redis 1.1:

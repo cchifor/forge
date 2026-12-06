@@ -1,0 +1,98 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { QueryClient, useQuery, useQueryClient, VueQueryPlugin } from '@tanstack/vue-query'
+import { defineComponent, h, ref } from 'vue'
+
+import { createLive, liveQuery } from '../../src/shared/live'
+import { installFakeLive, type FakeLive } from '../../src/shared/live/testing'
+
+// The live_query extra composed as an application would: a shell that runs the
+// stream for its tenant, and a screen whose polling query follows a topic.
+
+const tenant = ref('a')
+let fake: FakeLive
+let client: QueryClient
+
+function app(follow: boolean, queryFn: () => Promise<number>) {
+  const Screen = defineComponent({
+    setup() {
+      const options = {
+        queryKey: ['app', tenant.value, 'orders'],
+        queryFn,
+        refetchInterval: 60_000,
+        meta: { suppressToast: true },
+      }
+      const query = useQuery(follow ? liveQuery(options, { topics: ['orders'] }) : options)
+      return () => h('p', `orders: ${query.data.value ?? '…'}`)
+    },
+  })
+  const Shell = defineComponent({
+    setup() {
+      if (follow) {
+        createLive({
+          url: '/api/live/v1/stream',
+          queryClient: useQueryClient(),
+          scope: () => ['app', tenant.value],
+          headers: () => ({ 'X-Tenant': tenant.value }),
+        })
+      }
+      return () => h(Screen)
+    },
+  })
+  return mount(Shell, { global: { plugins: [[VueQueryPlugin, { queryClient: client }]] } })
+}
+
+/** A query function counting its calls and answering their number. */
+function counter() {
+  let calls = 0
+  return vi.fn(async () => ++calls)
+}
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } })
+  tenant.value = 'a'
+  fake = installFakeLive()
+})
+
+afterEach(() => {
+  fake.uninstall()
+  client.clear()
+  vi.useRealTimers()
+})
+
+describe('live_query in an application', () => {
+  it('re-reads the screen on a hint, and stops with the shell', async () => {
+    const queryFn = counter()
+    const wrapper = app(true, queryFn)
+    await flushPromises()
+    expect(wrapper.text()).toBe('orders: 1')
+    expect(fake.headers).toEqual({ 'X-Tenant': 'a' })
+    fake.hello(['orders'])
+    fake.hint('orders')
+    await vi.advanceTimersByTimeAsync(250)
+    await flushPromises()
+    expect(wrapper.text()).toBe('orders: 2')
+    wrapper.unmount()
+    expect(fake.connected).toBe(false)
+  })
+
+  it('without hints, polls exactly as the same screen without the extra', async () => {
+    const timeline = async (follow: boolean) => {
+      const queryFn = counter()
+      const wrapper = app(follow, queryFn)
+      const calls: number[] = []
+      for (let minute = 0; minute <= 10; minute++) {
+        await vi.advanceTimersByTimeAsync(minute === 0 ? 0 : 60_000)
+        calls.push(queryFn.mock.calls.length)
+      }
+      wrapper.unmount()
+      client.clear()
+      return calls
+    }
+    const without = await timeline(false)
+    const withLive = await timeline(true)
+    expect(withLive).toEqual(without)
+    expect(without).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+  })
+})

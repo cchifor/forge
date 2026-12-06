@@ -83,6 +83,11 @@ jobs:
           - language: vue
             kit: app-shell-no-auth
             args: --ui-kit nuxt-ui --frontend-app-template app-shell
+          # app-shell with the opt-in extras (ADR-016): the event_stream transport and
+          # live_query, whose unit, integration and browser tests carry their coverage.
+          - language: vue
+            kit: app-shell-live
+            args: --ui-kit nuxt-ui --auth --frontend-app-template app-shell --extras home,profile,settings,event_stream,live_query
           # The Node template without a database (http-service): its own
           # entrypoint, error and route tests carry the coverage gate.
           - language: node
