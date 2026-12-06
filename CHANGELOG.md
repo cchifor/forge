@@ -19,8 +19,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Chat apps: a DOMPurify without the template-expression bypass
 
-- A Vue or Svelte frontend with the AI chat requires `dompurify` `^3.5.0` (it allowed `^3.4.17` and `^3.4.16`): 3.5.0
-  is the first release fixed for GHSA-hrxw-jjj6-2g2j (high, `< 3.5.0`) and GHSA-qm7q-q8h9-jg8q (`< 3.4.18`), a
+- A Vue or Svelte frontend with the AI chat requires `dompurify` `^3.5.0` (Vue allowed `^3.4.17`, Svelte `^3.4.16`):
+  3.5.0 is the first release fixed for GHSA-hrxw-jjj6-2g2j (high, `< 3.5.0`) and GHSA-qm7q-q8h9-jg8q (`< 3.4.18`), a
   `SAFE_FOR_TEMPLATES` bypass. A lockfile resolved before could keep a vulnerable version; the new floor makes the
   next install move. Apps without the chat do not depend on `dompurify` and are unchanged.
 
