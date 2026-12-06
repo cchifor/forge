@@ -18,15 +18,16 @@
  *   holds the query, reconciliation included. An open poller permits a read.
  * - On return to a visible tab, non-polling reconcilers make up skipped reads,
  *   unless a read that started after the hint (a focus refetch, say) has
- *   already updated the data; polling consumers wait for their next poll.
+ *   already updated the data (a `setQueryData` write does not count); polling
+ *   consumers wait for their next poll.
  * - A query with no enabled observer is only marked stale.
  *
  * **When.** Each consumer has a trailing debounce (250 ms, at most 2 s after
  * the first hint of a burst), and its hint-driven reads are at least
  * `minSpacingMs` (5 s) apart: hints within that spacing collapse into one read.
  * A consumer already reading is marked dirty and read again after that read
- * ends; nothing is cancelled. A store's refresh in flight holds its
- * registration across a `reset()`, so an `enabled` toggle never starts a second.
+ * ends; nothing is cancelled. A store runs one refresh at a time: neither a
+ * `reset()` (an `enabled` toggle) nor a scope switch starts a second beside it.
  *
  * **`hello` and `gap`.** Only consumers that declared `reconcile: true` read
  * again (on `gap` at a random moment within its spread). Without an enabled
@@ -87,7 +88,7 @@ interface Slot {
   timer: ReturnType<typeof setTimeout> | null
   dueAt: number
   resume: boolean
-  /** A hidden hint is made up unless the query's `dataUpdateCount` has passed this. */
+  /** A hidden hint is made up unless the query's `dataUpdateCount` has passed this; each manual write raises it. */
   resumeAbove: number
   firstAt: number | null
   lastReadAt: number
@@ -96,11 +97,9 @@ interface Slot {
   cause: ReadCause
 }
 
-/** A store's registration; its refresh lock outlives the slots a reset drops. */
 interface Registration {
   consumer: LiveRefresher
   scope: string
-  inFlight: boolean
 }
 
 type Mode = 'read' | 'stale' | 'skip'
@@ -154,6 +153,14 @@ export function createBridge(options: BridgeOptions): Bridge {
   const maxDebounceMs = options.maxDebounceMs ?? 2000
   const slots = new Map<string, Slot>()
   const refreshers = new Map<number, Registration>()
+  // A store's refresh lock belongs to the store, not to a registration: it
+  // outlives the slots a reset drops and the registration a scope switch replaces.
+  const locks = new WeakMap<LiveRefresher, { inFlight: boolean }>()
+  const lockOf = (consumer: LiveRefresher) => {
+    let lock = locks.get(consumer)
+    if (!lock) locks.set(consumer, (lock = { inFlight: false }))
+    return lock
+  }
   let nextRefresher = 0
   let disposed = false
   const scopeKey = () => hashKey(options.scope())
@@ -245,13 +252,12 @@ export function createBridge(options: BridgeOptions): Bridge {
   }
 
   const fireRefresher = (key: string, slot: Slot) => {
-    const id = Number(key.slice(2))
-    const refresher = refresherOf(id)
+    const refresher = refresherOf(Number(key.slice(2)))
     if (!refresher) {
       slots.delete(key)
       return
     }
-    const registration = refreshers.get(id)!
+    const lock = lockOf(refresher)
     const polling = refresher.polling?.() ?? true
     const reconcile = slot.reconcile
     if (!focusManager.isFocused()) {
@@ -259,7 +265,7 @@ export function createBridge(options: BridgeOptions): Bridge {
       return
     }
     if (!(polling || reconcile)) return
-    if (registration.inFlight) {
+    if (lock.inFlight) {
       slot.dirty = true
       return
     }
@@ -275,18 +281,23 @@ export function createBridge(options: BridgeOptions): Bridge {
       return
     }
     if (!(result instanceof Promise)) return
-    // The lock belongs to the registration, so a reset (an `enabled` toggle)
-    // cannot start a second refresh beside this one.
-    registration.inFlight = true
+    // Neither a reset (an `enabled` toggle) nor a scope switch starts a second
+    // refresh of this store beside this one.
+    lock.inFlight = true
     result
       .catch(() => {})
       .finally(() => {
-        registration.inFlight = false
-        // A trigger while it ran reads once more; a reset dropped earlier ones with their slot.
-        const current = slots.get(key)
-        if (current?.dirty) {
-          current.dirty = false
-          schedule(key, current)
+        lock.inFlight = false
+        // A trigger while it ran, for any current registration of this store,
+        // reads once more; a reset dropped earlier ones with their slots.
+        for (const [id, registration] of refreshers) {
+          if (registration.consumer !== refresher) continue
+          const pending = 'r:' + id
+          const current = slots.get(pending)
+          if (current?.dirty) {
+            current.dirty = false
+            schedule(pending, current)
+          }
         }
       })
   }
@@ -302,6 +313,9 @@ export function createBridge(options: BridgeOptions): Bridge {
     }
     if (event.type !== 'updated') return
     const slot = slots.get(key)
+    // A write (`setQueryData`) also counts as a data update, but it is no read:
+    // it must not satisfy a remembered hidden hint.
+    if (slot?.resume && event.action.type === 'success' && event.action.manual) slot.resumeAbove += 1
     if (!slot?.dirty || event.query.state.fetchStatus !== 'idle') return
     slot.dirty = false
     schedule(key, slot)
@@ -347,7 +361,7 @@ export function createBridge(options: BridgeOptions): Bridge {
     registerRefresher(consumer) {
       if (disposed) return () => {}
       const id = nextRefresher++
-      refreshers.set(id, { consumer, scope: scopeKey(), inFlight: false })
+      refreshers.set(id, { consumer, scope: scopeKey() })
       return () => {
         refreshers.delete(id)
         const key = 'r:' + id

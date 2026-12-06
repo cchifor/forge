@@ -464,6 +464,19 @@ describe('bridge regressions', () => {
     finish('third')
   })
 
+  it('still makes up a hidden hint after a manual write: only a read satisfies it', async () => {
+    const key = ['app', 'a', 'r']
+    const { queryFn } = observe(key, { topics: ['t'], reconcile: true }, { refetchOnWindowFocus: false })
+    await settle()
+    focusManager.setFocused(false)
+    bridge.hint('t')
+    client.setQueryData(key, 'optimistic')
+    focusManager.setFocused(true)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(queryFn).toHaveBeenCalledTimes(2)
+    expect(reads).toEqual(['hint'])
+  })
+
   it.each([false, () => false] as const)('reads through an open poller despite another observer’s closed gate: %s', async (gate) => {
     const key = ['app', 'a', 'r']
     const queryFn = vi.fn(async () => 'data')

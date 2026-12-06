@@ -17,7 +17,7 @@
  *   twice the policy cap). `Retry-After` caps its floor at 10 minutes, then adds
  *   jitter up to the policy cap. Capping the floor preserves the random spread.
  *   Going back `online` reconnects within `onlineJitterMs`, but never before the
- *   floor of a `retry:` or `Retry-After` wait ends.
+ *   floor of a `retry:`, `Retry-After` or `reconnect(delayMs)` wait ends.
  * - **401 and 403.** They back off like any failure. The transport never
  *   calls a session endpoint, never refreshes a token and never signs anyone
  *   out: the application's own requests stay the only path that does.
@@ -28,8 +28,9 @@
  *   delay connects immediately, and a zero idle timeout disables the watchdog.
  * - **Hidden tab.** With `visibleOnly`, the stream closes after the tab stays
  *   hidden `hiddenDelayMs` and opens again when it is visible, after the rest of
- *   a `retry:` or `Retry-After` floor it interrupted. A stream stopped after its
- *   schedule (`error`) stays stopped until the caller reconnects.
+ *   a `retry:`, `Retry-After` or `reconnect(delayMs)` floor it interrupted. A
+ *   fixed schedule goes on where it was, and a stream stopped after it (`error`)
+ *   stays stopped until the caller reconnects.
  */
 import {
   createEventStreamParser,
@@ -109,7 +110,10 @@ export interface OpenEventStreamOptions {
 export interface EventStreamHandle {
   readonly state: EventStreamState
   readonly lastEventId: string
-  /** Drop the connection; omitted delay means now, supplied delays (even 0) have a 500 ms floor. */
+  /**
+   * Drop the connection; omitted delay means now, supplied delays (even 0) have a 500 ms floor.
+   * Neither `online` nor a return to the tab connects before a supplied delay ends.
+   */
   reconnect(delayMs?: number): void
   /** Change the idle watchdog, for example to twice the server's announced heartbeat. */
   setIdleTimeout(ms: number): void
@@ -172,8 +176,8 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
   let failures = 0
   let serverRetryMs: number | undefined
   let retryAfterMs: number | undefined
-  // When the server's floor (`retry:` or `Retry-After`) of the pending wait
-  // ends, or 0: neither `online` nor a return to the tab connects before it.
+  // When the floor of the pending wait (`retry:`, `Retry-After` or a delay given
+  // to reconnect()) ends, or 0: neither `online` nor a return to the tab connects before it.
   let floorDueAt = 0
   // Each connection attempt has its own token: a late continuation of an
   // aborted attempt sees a newer token and stops.
@@ -386,7 +390,8 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
     }
     hiddenTimer = clear(hiddenTimer)
     if (state === 'paused') {
-      failures = 0
+      // A fixed schedule goes on where it was: only a stream open 60 s restores it.
+      if (!schedule) failures = 0
       const rest = floorDueAt - Date.now()
       if (rest > 0) scheduleConnect(rest)
       else void connect()
@@ -423,8 +428,12 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
       abortAttempt()
       failures = 0
       floorDueAt = 0
-      if (delayMs !== undefined) scheduleConnect(clampStreamDelay(delayMs, retryCap))
-      else void connect()
+      if (delayMs !== undefined) {
+        // A requested delay (a `bye`'s) is a floor too: `online` and a tab return wait it out.
+        const delay = clampStreamDelay(delayMs, retryCap)
+        floorDueAt = Date.now() + delay
+        scheduleConnect(delay)
+      } else void connect()
       // From `error` in a hidden tab, too, the stream closes after the hidden delay.
       pauseWhenHidden()
     },

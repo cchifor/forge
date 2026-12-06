@@ -261,7 +261,8 @@ files: nothing generated imports them, and the project composes them.
   only marked stale too. A query with no interval configured is left alone unless
   it declares `reconcile: true`, which also re-reads it on `hello` and `gap` and
   makes up hidden-tab reads on return, unless a read that started after the hint
-  (a focus refetch, say) already updated the data. Only enabled observers count.
+  (a focus refetch, say) already updated the data; a `setQueryData` write does
+  not count. Only enabled observers count.
   If none polls, any enabled observer's configured closed gate holds the query,
   reconciliation included. Another enabled observer with an open polling interval permits a
   hint-driven read: it only brings forward that observer's next read (parity).

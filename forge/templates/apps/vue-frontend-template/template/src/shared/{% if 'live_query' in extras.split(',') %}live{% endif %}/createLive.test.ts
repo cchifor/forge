@@ -354,6 +354,41 @@ it.each(['hello', 'hint'] as const)('runs one store refresh at a time across an 
   stop()
 })
 
+it('runs one store refresh at a time across a scope switch: B’s once, after A’s settles', async () => {
+  let running = 0
+  let most = 0
+  const tenants: (string | null)[] = []
+  const pending: (() => void)[] = []
+  const refresh = vi.fn(() => {
+    running += 1
+    most = Math.max(most, running)
+    tenants.push(vendor.value)
+    return new Promise<void>((resolve) => pending.push(() => {
+      running -= 1
+      resolve()
+    }))
+  })
+  const instance = start()
+  const stop = useLiveRefresh({ live: instance, topics: ['orders'], refresh })
+  fake.hint('orders')
+  await vi.advanceTimersByTimeAsync(250)
+  expect(tenants).toEqual(['a'])
+  vendor.value = 'b'
+  await nextTick()
+  fake.hint('orders')
+  await vi.advanceTimersByTimeAsync(10_000)
+  // A's refresh is still pending: B's waits for it.
+  expect(tenants).toEqual(['a'])
+  pending.shift()!()
+  await vi.advanceTimersByTimeAsync(250)
+  expect(tenants).toEqual(['a', 'b'])
+  expect(most).toBe(1)
+  pending.shift()!()
+  await vi.advanceTimersByTimeAsync(10_000)
+  expect(refresh).toHaveBeenCalledTimes(2)
+  stop()
+})
+
 it('moves a store registration through A → B → A, dropping pending work and old frames', async () => {
   const streams: LiveSourceOptions[] = []
   setLiveSourceFactory((options) => {

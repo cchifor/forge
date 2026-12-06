@@ -315,6 +315,32 @@ describe('openEventStream', () => {
     expect(states.at(-1)).toBe('open')
   })
 
+  it.each(['online', 'a tab return'] as const)('waits out a reconnect(5000), as a bye asks, on %s', async (event) => {
+    fetchMock.mockResolvedValueOnce(stream().response).mockResolvedValueOnce(stream().response)
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    const { states } = open({
+      reconnect: { baseMs: 1000, capMs: 30_000, onlineJitterMs: 3000 },
+      visibleOnly: { hiddenDelayMs: 1000 },
+    })
+    await settle()
+    handle!.reconnect(5000)
+    if (event === 'online') {
+      await vi.advanceTimersByTimeAsync(2000)
+      window.dispatchEvent(new Event('online'))
+    } else {
+      setVisibility('hidden')
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(states.at(-1)).toBe('paused')
+      await vi.advanceTimersByTimeAsync(1000)
+      setVisibility('visible')
+    }
+    await vi.advanceTimersByTimeAsync(2999)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(states.at(-1)).toBe('open')
+  })
+
   it('closes a silent stream after the idle timeout; a keepalive comment counts as activity', async () => {
     const s = stream()
     fetchMock.mockResolvedValueOnce(s.response).mockResolvedValueOnce(stream().response)
@@ -463,6 +489,29 @@ describe('openEventStream', () => {
     expect(handle!.state).toBe('open')
     await vi.advanceTimersByTimeAsync(1000)
     expect(handle!.state).toBe('paused')
+  })
+
+  it('goes on with a fixed schedule after a hide and show, and still stops', async () => {
+    fetchMock.mockRejectedValue(new TypeError('offline'))
+    const { states } = open({ visibleOnly: { hiddenDelayMs: 1000 } })
+    await settle()
+    // The first failure: 2 s are due. The tab hides past its delay and shows.
+    setVisibility('hidden')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(states.at(-1)).toBe('paused')
+    setVisibility('visible')
+    await settle()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    // That failure takes the next delay, 5 s, not the first again; then 10 s, then stop.
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    await vi.advanceTimersByTimeAsync(600_000)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    expect(handle!.state).toBe('error')
   })
 
   it.each(['Retry-After', 'retry:'] as const)('waits out the rest of a %s wait the hidden tab interrupted', async (kind) => {
