@@ -145,7 +145,7 @@ describe('openEventStream', () => {
     expect(fetchMock.mock.calls.length).toBeLessThan(20)
   })
 
-  it('takes the schedule in turn, resets it when a stream opens, and stops after its last delay', async () => {
+  it('takes the schedule in turn, restores it once a stream stayed open 60 s, and stops after its last delay', async () => {
     const s = stream()
     fetchMock
       .mockRejectedValueOnce(new TypeError('offline'))
@@ -157,6 +157,7 @@ describe('openEventStream', () => {
     expect(states.at(-1)).toBe('waiting')
     await vi.advanceTimersByTimeAsync(2000)
     expect(states.at(-1)).toBe('open')
+    await vi.advanceTimersByTimeAsync(60_000)
     s.fail(new TypeError('reset'))
     await settle()
     // The schedule restarted at its first delay: 2 s, then 5 s, then 10 s, then stop.
@@ -170,6 +171,29 @@ describe('openEventStream', () => {
     await vi.advanceTimersByTimeAsync(60_000)
     expect(fetchMock).toHaveBeenCalledTimes(5)
     expect(states.at(-1)).toBe('error')
+  })
+
+  it('spends the schedule on a server that answers and closes at once, then stops', async () => {
+    fetchMock.mockImplementation(async () => {
+      const s = stream()
+      s.end()
+      return s.response
+    })
+    const { states, errors } = open()
+    await settle()
+    expect(errors.map((e) => e.kind)).toEqual(['ended'])
+    // Each stream ends before it stayed open 60 s: 2 s, then 5 s, then 10 s, then stop.
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    await vi.advanceTimersByTimeAsync(600_000)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    expect(errors.map((e) => e.kind)).toEqual(['ended', 'ended', 'ended', 'ended'])
+    expect(states.at(-1)).toBe('error')
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('reconnects without a budget, with full jitter under a cap', async () => {
@@ -259,6 +283,34 @@ describe('openEventStream', () => {
     expect(states.at(-1)).toBe('waiting')
     window.dispatchEvent(new Event('online'))
     await vi.advanceTimersByTimeAsync(1500)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(states.at(-1)).toBe('open')
+  })
+
+  it.each([
+    ['Retry-After', { schedule: [2000] }],
+    ['Retry-After', { baseMs: 1000, capMs: 30_000, onlineJitterMs: 3000 }],
+    ['retry:', { baseMs: 1000, capMs: 30_000, onlineJitterMs: 3000 }],
+  ] as const)('going back online never cuts a %s wait short (%j)', async (kind, reconnect) => {
+    const s = stream()
+    fetchMock
+      .mockResolvedValueOnce(kind === 'retry:' ? s.response : reply(503, { 'Retry-After': '20' }))
+      .mockResolvedValueOnce(stream().response)
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    const { states } = open({ reconnect })
+    await settle()
+    if (kind === 'retry:') {
+      s.push('retry: 20000\n\n')
+      s.end()
+      await settle()
+    }
+    expect(states.at(-1)).toBe('waiting')
+    await vi.advanceTimersByTimeAsync(1000)
+    window.dispatchEvent(new Event('online'))
+    // The server's 20 s still hold: the reconnect waits for them.
+    await vi.advanceTimersByTimeAsync(18_999)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(states.at(-1)).toBe('open')
   })
@@ -389,6 +441,57 @@ describe('openEventStream', () => {
     expect(states.at(-1)).toBe('open')
   })
 
+  it('keeps a spent schedule spent across a hide and show, until the caller reconnects', async () => {
+    fetchMock.mockRejectedValue(new TypeError('offline'))
+    const { states } = open({ reconnect: { schedule: [10] }, visibleOnly: { hiddenDelayMs: 1000 } })
+    await vi.advanceTimersByTimeAsync(10)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(states.at(-1)).toBe('error')
+    setVisibility('hidden')
+    await vi.advanceTimersByTimeAsync(1000)
+    setVisibility('visible')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(states).not.toContain('paused')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(handle!.state).toBe('error')
+    // The caller's reconnect in a hidden tab still closes after the hidden delay.
+    setVisibility('hidden')
+    await vi.advanceTimersByTimeAsync(1000)
+    fetchMock.mockResolvedValueOnce(stream().response)
+    handle!.reconnect()
+    await settle()
+    expect(handle!.state).toBe('open')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(handle!.state).toBe('paused')
+  })
+
+  it.each(['Retry-After', 'retry:'] as const)('waits out the rest of a %s wait the hidden tab interrupted', async (kind) => {
+    const s = stream()
+    fetchMock
+      .mockResolvedValueOnce(kind === 'retry:' ? s.response : reply(503, { 'Retry-After': '20' }))
+      .mockResolvedValueOnce(stream().response)
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    const { states } = open({ reconnect: { baseMs: 1000, capMs: 30_000 }, visibleOnly: { hiddenDelayMs: 1000 } })
+    await settle()
+    if (kind === 'retry:') {
+      s.push('retry: 20000\n\n')
+      s.end()
+      await settle()
+    }
+    // A reconnect is due at 20 s; the tab hides and pauses it.
+    setVisibility('hidden')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(states.at(-1)).toBe('paused')
+    await vi.advanceTimersByTimeAsync(4000)
+    setVisibility('visible')
+    expect(states.at(-1)).toBe('waiting')
+    await vi.advanceTimersByTimeAsync(14_999)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(states.at(-1)).toBe('open')
+  })
+
   it('opened in a hidden tab, waits for it to be visible', async () => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
     fetchMock.mockResolvedValueOnce(stream().response)
@@ -437,6 +540,9 @@ describe('transport regression boundaries', () => {
     await vi.advanceTimersByTimeAsync(2000)
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(handle!.state).toBe('open')
+    // Only the open stream's 60 s budget reset is left; it fires once.
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(vi.getTimerCount()).toBe(0)
   })
 

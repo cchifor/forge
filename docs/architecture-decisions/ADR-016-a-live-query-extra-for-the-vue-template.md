@@ -55,8 +55,10 @@ channel, and its own docstring rules out a shared multi-tenant bus.
    - The idle watchdog also bounds connection setup, before a response arrives.
      After opening it closes the stream after twice the server's heartbeat.
    - Reconnects can be unbounded, with full-jitter backoff and a cap,
-     honouring `retry:`, `Retry-After` and `online`. The last `retry:` persists
-     across connections and interruptions, as a floor with jitter on top.
+     honouring `retry:`, `Retry-After` and `online`. Going back `online`
+     shortens the backoff, never a `retry:` or `Retry-After` floor. The last
+     `retry:` persists across connections and interruptions, as a floor with
+     jitter on top.
      Server reconnect delays have a 500 ms floor; `retry:` and `bye.retry_ms`
      are capped by the policy (30 s by default), itself bounded to 500 ms–10 min.
      The floor is capped before adding jitter, so the spread survives at the
@@ -72,7 +74,8 @@ channel, and its own docstring rules out a shared multi-tenant bus.
      delays saturate at the ceiling. Empty ids reset the reconnect cursor, and
      id-only completed blocks update it too.
    - A visible-tab-only mode closes the stream after a hidden delay and
-     reopens it on return.
+     reopens it on return, after the rest of a `retry:` or `Retry-After` floor
+     it interrupted. A stream stopped after its schedule stays stopped.
    - Headers can come from a function, called on each connect.
    - The transport never calls the API client's session refresh and never
      signs anyone out: a 401 or 403 backs off. The application's own requests
@@ -138,12 +141,15 @@ channel, and its own docstring rules out a shared multi-tenant bus.
      - On return to a visible tab, non-polling reconciling queries and stores
        make up reads marked stale or skipped while hidden, respecting spacing
        and gates, considering only enabled observers. At fire time, a catch-up
-       read is skipped if a focus refetch or another read has already cleared
-       the query's invalidation. Polling consumers keep their next-poll behaviour.
+       read is skipped if a read that started after the hint (a focus refetch
+       or another) has already updated the query's data; a request in flight at
+       the hint does not count. Polling consumers keep their next-poll behaviour.
      - Each consumer has a 250 ms trailing debounce (2 s maximum). A consumer
        already reading keeps its reconciliation eligibility, is marked dirty
-       and re-reads after that read, never cancelled. A gap spread cannot
-       postpone a pending hint. Inactive queries are only marked stale.
+       and re-reads after that read, never cancelled; a store's refresh keeps
+       this lock across a reset, so an `enabled` toggle never runs two at
+       once. A gap spread cannot postpone a pending hint. Inactive queries are
+       only marked stale.
      - A generation counter drops frames from an earlier scope. Only changes
        in enabled or the scope's hash reset the stream, not equal replacements.
    - **`installFakeLive()`**, for tests: `hint()`, `gap()`, `hello()` and

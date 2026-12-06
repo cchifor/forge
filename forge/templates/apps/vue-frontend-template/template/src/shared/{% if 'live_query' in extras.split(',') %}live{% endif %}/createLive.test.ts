@@ -318,6 +318,42 @@ it('refreshes a store registered before its tenant is known', async () => {
   stop()
 })
 
+it.each(['hello', 'hint'] as const)('runs one store refresh at a time across an enabled toggle (%s)', async (frame) => {
+  let running = 0
+  let most = 0
+  const pending: (() => void)[] = []
+  const refresh = vi.fn(() => {
+    running += 1
+    most = Math.max(most, running)
+    return new Promise<void>((resolve) => pending.push(() => {
+      running -= 1
+      resolve()
+    }))
+  })
+  const instance = start()
+  const stop = useLiveRefresh({ live: instance, topics: ['orders'], reconcile: true, refresh })
+  fake.hint('orders')
+  await vi.advanceTimersByTimeAsync(250)
+  expect(refresh).toHaveBeenCalledTimes(1)
+  enabled.value = false
+  await nextTick()
+  enabled.value = true
+  await nextTick()
+  if (frame === 'hello') fake.hello(['orders'])
+  else fake.hint('orders')
+  await vi.advanceTimersByTimeAsync(10_000)
+  // The first refresh is still pending: the new stream's trigger waits for it.
+  expect(refresh).toHaveBeenCalledTimes(1)
+  pending.shift()!()
+  await vi.advanceTimersByTimeAsync(250)
+  expect(refresh).toHaveBeenCalledTimes(2)
+  expect(most).toBe(1)
+  pending.shift()!()
+  await vi.advanceTimersByTimeAsync(10_000)
+  expect(refresh).toHaveBeenCalledTimes(2)
+  stop()
+})
+
 it('moves a store registration through A → B → A, dropping pending work and old frames', async () => {
   const streams: LiveSourceOptions[] = []
   setLiveSourceFactory((options) => {

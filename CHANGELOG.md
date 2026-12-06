@@ -17,7 +17,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   timeouts and `reconnect(0)` are raised to 500 ms. The last `retry:` persists across connections as a floor under
   the jittered backoff. A floor is capped before the jitter is added, so the spread survives at the ceiling: `retry:`
   waits at most twice the policy cap, `Retry-After` at most 10 min plus that cap (60 s and 10 min 30 s by default),
-  and `Retry-After` is cleared before error callbacks can reconnect. Every `data:` line counts toward the event bound;
+  and `Retry-After` is cleared before error callbacks can reconnect. Neither going back `online` nor a return to a
+  visible tab reconnects before such a floor ends. With a fixed schedule (`useEventStream`'s 2, 5 and 10 s), a stream
+  restores the budget only after staying open 60 s, so a server that answers and closes at once spends it and stops;
+  a spent budget stays spent while the tab hides and shows. Every `data:` line counts toward the event bound;
   id-only blocks and empty `id:` resets update the reconnect cursor and, on this transport, `useEventStream`'s
   `lastEventId`. `useEventStream` runs on it only when an option asks
   for it (`reconnect`, `visibleOnly`, `idleTimeoutMs`, `maxLineLength`, `maxEventLength`, or `headers` as a
@@ -28,10 +31,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   `liveQuery(options, { topics, ids?, reconcile? })`, which merges `{ live }` into a query's `meta`, a bridge that
   re-reads a matching query while it polls in a visible tab (debounced, at least 5 s apart, never cancelling a read;
   a query with `reconcile: true` and no configured interval also re-reads on `hello` and `gap` and makes up a read
-  missed while hidden, considering only enabled observers and skipping catch-up already satisfied by a focus read).
+  missed while hidden, considering only enabled observers and skipping catch-up only once a read started after the
+  hint, such as a focus read, has updated the data).
   If no enabled observer polls, any enabled observer's configured closed gate (literal `false` included) holds
   reconciliation; an open poller permits reads by polling parity. `useLiveRefresh({ live, topics, refresh })` for
-  stores follows that instance's scope changes and drops old pending work; `useLiveStatus` and `installFakeLive`
+  stores follows that instance's scope changes and drops old pending work, and runs one refresh at a time, across an
+  `enabled` toggle too; `useLiveStatus` and `installFakeLive`
   serve telemetry and tests. Both extras only add files: nothing generated
   imports them, and an `app-shell` render without them is unchanged.
 - **Changed, `crud-app`:** it renders every extra but `live_query`, so an update brings `openEventStream.ts`,

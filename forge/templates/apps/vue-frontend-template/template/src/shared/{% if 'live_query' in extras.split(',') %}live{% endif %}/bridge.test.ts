@@ -441,6 +441,29 @@ describe('bridge regressions', () => {
     expect(reads).toEqual(['hint'])
   })
 
+  it('still makes up a hidden hint when the request in flight at the hint resolves', async () => {
+    let finish!: (value: string) => void
+    const queryFn = vi.fn(() => new Promise<string>((resolve) => { finish = resolve }))
+    const { observer } = observe(['app', 'a', 'r'], { topics: ['t'], reconcile: true }, { refetchOnWindowFocus: false }, queryFn)
+    await settle()
+    finish('first')
+    await settle()
+    void observer.refetch()
+    expect(queryFn).toHaveBeenCalledTimes(2)
+    focusManager.setFocused(false)
+    bridge.hint('t')
+    expect(observer.getCurrentQuery().state.isInvalidated).toBe(true)
+    // The request started before the hint: its answer may predate the change.
+    finish('second')
+    await settle()
+    expect(observer.getCurrentQuery().state.isInvalidated).toBe(false)
+    focusManager.setFocused(true)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(queryFn).toHaveBeenCalledTimes(3)
+    expect(reads).toEqual(['hint'])
+    finish('third')
+  })
+
   it.each([false, () => false] as const)('reads through an open poller despite another observer’s closed gate: %s', async (gate) => {
     const key = ['app', 'a', 'r']
     const queryFn = vi.fn(async () => 'data')
