@@ -720,7 +720,6 @@ describe('transport regression boundaries', () => {
   )
 
   it.each(['30000', '9'.repeat(400)])('keeps jitter above the retry ceiling for %s', async (retry) => {
-    const delays: number[] = []
     for (const random of [0.25, 0.75]) {
       const s = stream()
       fetchMock.mockReset().mockResolvedValueOnce(s.response).mockResolvedValueOnce(stream().response)
@@ -730,17 +729,14 @@ describe('transport regression boundaries', () => {
       s.push(`retry: ${retry}\n\n`)
       s.end()
       await settle()
+      // The floor is held to the 30 s cap, and random × 30 s of jitter still comes on top.
       const delay = 30_000 + random * 30_000
       await vi.advanceTimersByTimeAsync(delay - 1)
       expect(fetchMock).toHaveBeenCalledTimes(1)
       await vi.advanceTimersByTimeAsync(1)
       expect(fetchMock).toHaveBeenCalledTimes(2)
-      expect(delay).toBeGreaterThanOrEqual(30_000)
-      expect(delay).toBeLessThan(60_000)
-      delays.push(delay)
       handle!.close()
     }
-    expect(delays[0]).not.toBe(delays[1])
   })
 
   it.each(['600', '9'.repeat(400)])('keeps jitter above the Retry-After ceiling for %s', async (retryAfter) => {
@@ -749,13 +745,12 @@ describe('transport regression boundaries', () => {
       vi.spyOn(Math, 'random').mockReturnValue(random)
       open({ reconnect: { baseMs: 30_000, capMs: 30_000 } })
       await settle()
+      // The floor is held to 10 min, and random × 30 s of jitter still comes on top.
       const delay = 600_000 + random * 30_000
       await vi.advanceTimersByTimeAsync(delay - 1)
       expect(fetchMock).toHaveBeenCalledTimes(1)
       await vi.advanceTimersByTimeAsync(1)
       expect(fetchMock).toHaveBeenCalledTimes(2)
-      expect(delay).toBeGreaterThanOrEqual(600_000)
-      expect(delay).toBeLessThan(630_000)
       handle!.close()
     }
   })

@@ -473,8 +473,8 @@
       "sha256": "58176f0d3a65b647"
     },
     "apps/admin/src/shared/composables/openEventStream.test.ts": {
-      "size": 32096,
-      "sha256": "fb884a063e3af49f"
+      "size": 31991,
+      "sha256": "a18a5ae49ceb5575"
     },
     "apps/admin/src/shared/composables/openEventStream.ts": {
       "size": 18351,
@@ -1065,8 +1065,8 @@
       "sha256": "58176f0d3a65b647"
     },
     "apps/frontend/src/shared/composables/openEventStream.test.ts": {
-      "size": 32096,
-      "sha256": "fb884a063e3af49f"
+      "size": 31991,
+      "sha256": "a18a5ae49ceb5575"
     },
     "apps/frontend/src/shared/composables/openEventStream.ts": {
       "size": 18351,
