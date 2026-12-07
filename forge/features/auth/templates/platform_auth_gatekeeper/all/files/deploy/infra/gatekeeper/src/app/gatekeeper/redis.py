@@ -39,6 +39,12 @@ _RECONNECT_ERRORS = (
     OSError,
 )
 
+# Atomic compare-and-delete: remove the key only while it still holds ARGV[1].
+_DELETE_IF_EQUALS = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+    "return redis.call('del', KEYS[1]) end return 0"
+)
+
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
 # ║  In-Memory Store                                                        ║
@@ -132,6 +138,15 @@ class InMemoryStore:
                 self._expiry.pop(key, None)
                 count += 1
         return count
+
+    async def delete_if_equals(self, key: str, value: str) -> int:
+        """Delete *key* only while it holds *value*; returns 1 if deleted, else 0."""
+        self._evict_if_expired(key)
+        if self._data.get(key) != value:
+            return 0
+        del self._data[key]
+        self._expiry.pop(key, None)
+        return 1
 
     async def incr(self, key: str) -> int:
         self._evict_if_expired(key)
@@ -582,6 +597,23 @@ class ResilientRedis:
 
     async def delete(self, *keys: str) -> int:
         return await self._exec("delete", *keys)  # type: ignore[return-value]
+
+    async def delete_if_equals(self, key: str, value: str) -> int:
+        """Delete *key* only while it holds *value*, atomically.
+
+        Runs a Lua compare-and-delete on live Redis and the in-memory store's
+        equivalent on fallback. Returns 1 if the key was deleted, else 0.
+        """
+        if self._using_redis:
+            try:
+                return int(
+                    await self._redis_client.eval(  # type: ignore[union-attr]
+                        _DELETE_IF_EQUALS, 1, key, value
+                    )
+                )
+            except _RECONNECT_ERRORS as exc:
+                self._on_redis_failure(exc)
+        return await self._memory.delete_if_equals(key, value)
 
     async def incr(self, key: str) -> int:
         return await self._exec("incr", key)  # type: ignore[return-value]

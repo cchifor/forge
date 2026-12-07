@@ -17,7 +17,6 @@ import jwt
 from fastapi import APIRouter, Form, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from redis.exceptions import WatchError
 
 import asyncio
 import hmac
@@ -914,17 +913,7 @@ async def _release_lock(redis: Any, lock: str, token: str) -> None:
     the lock of the next sign-in, and a third could create a second
     organization.
     """
-    async with redis.pipeline(transaction=True) as pipe:
-        try:
-            await pipe.watch(lock)
-            if await pipe.get(lock) != token:
-                return
-            pipe.multi()
-            pipe.delete(lock)
-            await pipe.execute()
-        except WatchError:
-            # Changed meanwhile: it is no longer this sign-in's lock.
-            return
+    await redis.delete_if_equals(lock, token)
 
 
 async def _own_organization(tc: TenantConfig, claims: Mapping[str, Any]) -> str | None:
