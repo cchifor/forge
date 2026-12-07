@@ -133,6 +133,15 @@ class InMemoryStore:
                 count += 1
         return count
 
+    async def delete_if_equals(self, key: str, value: str) -> int:
+        """Delete *key* only while it holds *value*; returns 1 if deleted, else 0."""
+        self._evict_if_expired(key)
+        if self._data.get(key) != value:
+            return 0
+        del self._data[key]
+        self._expiry.pop(key, None)
+        return 1
+
     async def incr(self, key: str) -> int:
         self._evict_if_expired(key)
         val = int(self._data.get(key, 0)) + 1
@@ -583,6 +592,32 @@ class ResilientRedis:
     async def delete(self, *keys: str) -> int:
         return await self._exec("delete", *keys)  # type: ignore[return-value]
 
+    async def delete_if_equals(self, key: str, value: str) -> int:
+        """Delete *key* only while it holds *value*, atomically.
+
+        On live Redis this is an optimistic transaction (``WATCH``/``MULTI``)
+        on the raw client: a change between the check and the delete aborts
+        it and nothing is deleted. The in-memory store does the same check on
+        fallback. Returns 1 if the key was deleted, else 0.
+        """
+        if self._using_redis:
+            try:
+                async with self._redis_client.pipeline(  # type: ignore[union-attr]
+                    transaction=True
+                ) as pipe:
+                    try:
+                        await pipe.watch(key)
+                        if await pipe.get(key) != value:
+                            return 0
+                        pipe.multi()
+                        pipe.delete(key)
+                        return int((await pipe.execute())[0])
+                    except redis.WatchError:
+                        return 0
+            except _RECONNECT_ERRORS as exc:
+                self._on_redis_failure(exc)
+        return await self._memory.delete_if_equals(key, value)
+
     async def incr(self, key: str) -> int:
         return await self._exec("incr", key)  # type: ignore[return-value]
 
@@ -667,8 +702,9 @@ def set_redis(client: Any) -> None:
     """
     Override the module-level Redis client.
 
-    Accepts a :class:`ResilientRedis`, a ``fakeredis`` instance (used in
-    tests), or ``None`` to clear.
+    Accepts a :class:`ResilientRedis` or ``None`` to clear. A fake client
+    used in tests must be wrapped in :class:`ResilientRedis`: callers use its
+    API (``delete_if_equals``), which a raw redis-py or fakeredis client lacks.
     """
     global _client
     _client = client
