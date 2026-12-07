@@ -148,6 +148,25 @@ describe('createLive', () => {
     expect(fake.connects).toBe(2)
   })
 
+  it.each([
+    ['a renamed required field', '{"v":2,"topics":["orders"],"heartbeat_s":15,"rotate_in":"PT4M"}'],
+    ['nothing but its version', '{"v":2}'],
+  ])('stops on a hello of another version with %s, reading its version first', (_shape, data) => {
+    const { status } = start()
+    fake.send('hello', data)
+    expect(status.value.state).toBe('stopped')
+    expect(fake.connected).toBe(false)
+    expect(telemetry.filter((e) => e.kind === 'ignored')).toEqual([])
+  })
+
+  it('ignores a version-1 hello it cannot read, and stays connected', () => {
+    const { status } = start()
+    fake.send('hello', '{"v":1,"topics":["orders"],"heartbeat_s":15,"rotate_in":"PT4M"}')
+    expect(telemetry).toContainEqual({ kind: 'ignored', event: 'hello' })
+    expect(status.value.state).toBe('connecting')
+    expect(fake.connected).toBe(true)
+  })
+
   it('reconnects on bye, and reports the cause', () => {
     const { status } = start()
     fake.hello(['orders'])
@@ -284,7 +303,7 @@ it('reconnects only when enabled or the scope value changes', async () => {
   expect(fake.connected).toBe(false)
 })
 
-it.each([['0', 500], ['4294967296', 30_000], ['9'.repeat(400), null]] as const)(
+it.each([['0', 500], ['60000', 60_000], ['4294967296', 600_000], ['9'.repeat(400), null]] as const)(
   'bounds or rejects a bye delay of %s', (retry, expected) => {
     const reconnect = vi.fn()
     let source!: LiveSourceOptions
@@ -298,6 +317,63 @@ it.each([['0', 500], ['4294967296', 30_000], ['9'.repeat(400), null]] as const)(
     else expect(reconnect).toHaveBeenCalledWith(expected)
   },
 )
+
+/** A network whose first stream says hello and then `bye` with this `retry_ms`; later streams stay open. */
+function stubByeNetwork(retryMs: number) {
+  fake.uninstall()
+  const encoder = new TextEncoder()
+  const frames = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode('event: hello\ndata: {"v":1,"topics":["orders"],"heartbeat_s":15,"rotate_in_s":240}\n\n'))
+      controller.enqueue(encoder.encode(`event: bye\ndata: {"reason":"rotate","retry_ms":${retryMs}}\n\n`))
+    },
+  })
+  const headers = { 'Content-Type': 'text/event-stream' }
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(new Response(frames, { headers }))
+    .mockImplementation(async () => new Response(new ReadableStream<Uint8Array>(), { headers }))
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+it.each([[60_000, 60_000], [900_000, 600_000]])(
+  'waits a bye of %s ms for %s ms on the event_stream transport, past the 30 s backoff cap', async (retryMs, wait) => {
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    const fetchMock = stubByeNetwork(retryMs)
+    const { status } = start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(telemetry).toContainEqual({ kind: 'reconnect', cause: 'bye' })
+    expect(status.value.state).toBe('reconnecting')
+    await vi.advanceTimersByTimeAsync(wait - 1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  },
+)
+
+it('spreads the tabs one bye reaches above its retry_ms, never before it', async () => {
+  const times: number[] = []
+  for (const random of [0.1, 0.5, 0.9]) {
+    vi.spyOn(Math, 'random').mockReturnValue(random)
+    const fetchMock = stubByeNetwork(60_000)
+    const t0 = Date.now()
+    start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    for (let step = 0; step < 10 && fetchMock.mock.calls.length < 2; step += 1) {
+      await vi.advanceTimersToNextTimerAsync()
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const reconnectedAfter = Date.now() - t0
+    // The bye's 60 s, then random × the default backoff base (1 s).
+    expect(reconnectedAfter).toBeGreaterThanOrEqual(60_000)
+    expect(reconnectedAfter).toBe(60_000 + random * 1000)
+    times.push(reconnectedAfter)
+    live!.stop()
+  }
+  expect(new Set(times).size).toBe(times.length)
+})
 
 it.each([[0.00001, 500], [Number.MAX_VALUE, 600_000]])('bounds the heartbeat watchdog for %s seconds', (heartbeat, expected) => {
   start()

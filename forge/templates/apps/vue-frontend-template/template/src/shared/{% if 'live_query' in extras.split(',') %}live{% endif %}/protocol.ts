@@ -12,8 +12,9 @@
  *
  * A server sends `hello` only once its subscription is live, and a keepalive
  * comment within `heartbeat_s` of silence. Unknown events, unknown keys and
- * topics no consumer declares are ignored; a `hello` of another version closes
- * the stream.
+ * topics no consumer declares are ignored. A `hello`'s `v` is read before its
+ * other fields: a `hello` whose `v` is not 1 closes the stream, whatever the
+ * rest of it looks like.
  */
 import { z } from 'zod'
 
@@ -43,8 +44,14 @@ export type StatusFrame = z.infer<typeof statusFrame>
 export type GapFrame = z.infer<typeof gapFrame>
 export type ByeFrame = z.infer<typeof byeFrame>
 
+/** A `hello` that advertises another version: only its `v` is read. */
+export interface UnsupportedHello {
+  v: unknown
+}
+
 export type LiveFrame =
   | ({ type: 'hello' } & HelloFrame)
+  | ({ type: 'unsupported' } & UnsupportedHello)
   | ({ type: 'hint' } & HintFrame)
   | ({ type: 'status' } & StatusFrame)
   | ({ type: 'gap' } & GapFrame)
@@ -60,9 +67,14 @@ const SCHEMAS = {
 
 export type LiveFrameType = keyof typeof SCHEMAS
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
 /**
  * One SSE event as a frame: `null` for an unknown event or data that is not a
- * valid frame of its kind.
+ * valid frame of its kind. A `hello` that advertises a `v` other than
+ * `LIVE_PROTOCOL_VERSION` is `unsupported` before any other field is checked,
+ * since another version may give them another shape.
  */
 export function parseFrame(event: string, data: string): LiveFrame | null {
   if (!Object.hasOwn(SCHEMAS, event)) return null
@@ -72,6 +84,9 @@ export function parseFrame(event: string, data: string): LiveFrame | null {
     json = JSON.parse(data)
   } catch {
     return null
+  }
+  if (type === 'hello' && isRecord(json) && Object.hasOwn(json, 'v') && json.v !== LIVE_PROTOCOL_VERSION) {
+    return { type: 'unsupported', v: json.v }
   }
   const parsed = SCHEMAS[type].safeParse(json)
   return parsed.success ? ({ type, ...parsed.data } as LiveFrame) : null

@@ -291,16 +291,15 @@ describe('the bridge: hello and gap', () => {
   it('re-reads only consumers that opted in with reconcile, polling or not', async () => {
     const reconciling = observe(['app', 'a', 'r'], { topics: ['t'], reconcile: true })
     const poller = observe(['app', 'a', 'p'], { topics: ['t'] }, POLL)
-    let open = false
-    const closedGate = observe(['app', 'a', 'g'], { topics: ['t'] }, { refetchInterval: () => (open ? 30_000 : false) })
+    // Neither polls nor opted in: hello leaves it alone.
+    const plain = observe(['app', 'a', 'n'], { topics: ['t'] })
     await settle()
     bridge.reconcile('hello')
     await vi.advanceTimersByTimeAsync(250)
     expect(reconciling.queryFn).toHaveBeenCalledTimes(2)
     expect(poller.queryFn).toHaveBeenCalledTimes(1)
-    expect(closedGate.queryFn).toHaveBeenCalledTimes(1)
+    expect(plain.queryFn).toHaveBeenCalledTimes(1)
     expect(reads).toEqual(['hello'])
-    open = true
   })
 
   it('spreads gap reads over the spread', async () => {

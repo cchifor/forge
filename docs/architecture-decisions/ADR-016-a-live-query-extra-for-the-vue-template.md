@@ -57,11 +57,20 @@ channel, and its own docstring rules out a shared multi-tenant bus.
    - Reconnects can be unbounded, with full-jitter backoff and a cap,
      honouring `retry:`, `Retry-After` and `online`. Going back `online`
      shortens the backoff, never a `retry:` or `Retry-After` floor or a delay
-     given to `reconnect()` (a `bye`'s). The last
+     given to `reconnect()` (a `bye`'s). While such a floor is pending, going
+     back `online` keeps the jitter the wait drew above it: tabs given one
+     `Retry-After` must not reconnect together the moment it ends. The last
      `retry:` persists across connections and interruptions, as a floor with
      jitter on top.
-     Server reconnect delays have a 500 ms floor; `retry:` and `bye.retry_ms`
-     are capped by the policy (30 s by default), itself bounded to 500 ms–10 min.
+     Server reconnect delays have a 500 ms floor. `retry:` is capped by the
+     policy (30 s by default), itself bounded to 500 ms–10 min; `bye.retry_ms`,
+     like any delay given to `reconnect()`, is held to 500 ms–10 min whatever
+     the policy's cap, in `createLive` and in the transport. One `bye` can
+     reach every tab at once, so under a backoff policy the transport adds the
+     first backoff's draw above that delay: a random part up to the policy's
+     base (1 s by default), never before the delay and at most 10 min plus the
+     base. With a fixed schedule, which draws no jitter anywhere, it waits the
+     delay exactly.
      The floor is capped before adding jitter, so the spread survives at the
      ceiling: `retry:` waits at most twice the policy cap (60 s by default).
      `Retry-After` caps its floor at 10 min, then adds jitter up to the policy
@@ -76,8 +85,9 @@ channel, and its own docstring rules out a shared multi-tenant bus.
      id-only completed blocks update it too.
    - A visible-tab-only mode closes the stream after a hidden delay and
      reopens it on return, after the rest of a `retry:`, `Retry-After` or
-     `reconnect()` floor it interrupted. A fixed schedule goes on where it was,
-     and a stream stopped after it stays stopped.
+     `reconnect()` floor it interrupted and the jitter drawn above it. A fixed
+     schedule draws no jitter; it goes on where it was, and a stream stopped
+     after it stays stopped.
    - Headers can come from a function, called on each connect.
    - The transport never calls the API client's session refresh and never
      signs anyone out: a 401 or 403 backs off. The application's own requests
@@ -95,7 +105,9 @@ channel, and its own docstring rules out a shared multi-tenant bus.
      | `gap` | `{spread_ms}` | hints may have been missed |
      | `bye` | `{reason, retry_ms}` | the server closes; reconnect after `retry_ms` |
 
-     Unknown events and topics are ignored. An unknown `v` closes the stream.
+     Unknown events and topics are ignored. A `hello`'s `v` is read before
+     its other fields, since another version may give them another shape: a
+     `v` other than 1 closes the stream, whatever the rest of the frame holds.
    - **`createLive({ url, queryClient, scope, headers, enabled })`.** `queryClient`
      is required. `scope` returns the
      query-key prefix of the current tenant (or `[]`), `headers` the request

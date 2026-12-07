@@ -27,8 +27,21 @@ describe('parseFrame', () => {
     expect(parseFrame('hint', '{"topic":"a","extra":true}')).toEqual({ type: 'hint', topic: 'a' })
   })
 
-  it('reads a hello of another version, for createLive to refuse', () => {
-    expect(parseFrame('hello', '{"v":2,"topics":[],"heartbeat_s":15,"rotate_in_s":0}')).toMatchObject({ v: 2 })
+  it('reads a hello’s version before its other fields, so createLive can refuse another version of any shape', () => {
+    expect(parseFrame('hello', '{"v":2,"topics":[],"heartbeat_s":15,"rotate_in_s":0}')).toEqual({ type: 'unsupported', v: 2 })
+    expect(parseFrame('hello', '{"v":2,"topics":["a"],"heartbeat_s":15,"rotate_in":"PT4M"}')).toEqual({
+      type: 'unsupported',
+      v: 2,
+    })
+    expect(parseFrame('hello', '{"v":2}')).toEqual({ type: 'unsupported', v: 2 })
+    expect(parseFrame('hello', '{"v":"1","topics":["a"],"heartbeat_s":15,"rotate_in_s":240}')).toEqual({
+      type: 'unsupported',
+      v: '1',
+    })
+    // A hello that advertises no version, or version 1 in another shape, is no frame at all.
+    expect(parseFrame('hello', '{"topics":["a"],"heartbeat_s":15,"rotate_in_s":240}')).toBeNull()
+    expect(parseFrame('hello', '[2]')).toBeNull()
+    expect(parseFrame('hello', '{"v":1,"topics":["a"],"heartbeat_s":15,"rotate_in":"PT4M"}')).toBeNull()
   })
 
   it('ignores unknown events, invalid JSON and invalid frames', () => {
