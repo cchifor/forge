@@ -78,7 +78,7 @@ async def runtime(tmp_path, monkeypatch):
         )
     )
     ring = FileKeyRing(tmp_path)
-    sessions = ServerSessionStore(redis, Fernet(Fernet.generate_key()))
+    sessions = ServerSessionStore(resilient, Fernet(Fernet.generate_key()))
     # Import the real routing factory only after settings/fixtures are installed.
     from app.main import _configure_routers
 
@@ -87,7 +87,7 @@ async def runtime(tmp_path, monkeypatch):
     app.state.key_ring = ring
     app.state.server_session = sessions
     app.state.internal_token_cache = InternalTokenCache(
-        redis=redis,
+        redis=resilient,
         key_ring=ring,
         issuer=cfg.gatekeeper_issuer,
         audience=cfg.internal_token_audience,
@@ -96,7 +96,9 @@ async def runtime(tmp_path, monkeypatch):
     registry = load_registry(Path("secrets/service_registry.yaml"))
     app.state.service_registry = registry
     app.state.service_verifier = PreSharedSecretVerifier(registry)
-    app.state.delegation_grant_store = DelegationGrantStore(redis, Fernet(Fernet.generate_key()))
+    app.state.delegation_grant_store = DelegationGrantStore(
+        resilient, Fernet(Fernet.generate_key())
+    )
     client = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://app.localhost"
     )
@@ -889,6 +891,7 @@ async def test_own_organization_signs_a_new_user_in_to_a_new_organization(
     session = await r.sessions.get(second.cookies["tenant_session_id"])
     assert session.tenant_id == OTHER and session.sub == "newcomer"
     assert len(orgs.created) == 1
+    assert await r.redis.get("gk:own-organization:app:newcomer") is None
 
 
 @pytest.mark.parametrize("finished", [True, False])

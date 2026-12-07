@@ -702,8 +702,9 @@ def set_redis(client: Any) -> None:
     """
     Override the module-level Redis client.
 
-    Accepts a :class:`ResilientRedis`, a ``fakeredis`` instance (used in
-    tests), or ``None`` to clear.
+    Accepts a :class:`ResilientRedis` or ``None`` to clear. A fake client
+    used in tests must be wrapped in :class:`ResilientRedis`: callers use its
+    API (``delete_if_equals``), which a raw redis-py or fakeredis client lacks.
     """
     global _client
     _client = client
