@@ -1945,8 +1945,8 @@
       "sha256": "3a101af1fea7e572"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/redis.py": {
-      "size": 26916,
-      "sha256": "10a07e19851827dd"
+      "size": 27173,
+      "sha256": "6404993354e48c3f"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/routes.py": {
       "size": 55840,

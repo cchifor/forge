@@ -4,8 +4,8 @@
 which has no ``watch``: the first ``/callback`` of a new person raised
 ``AttributeError`` after the organization was created, and the lock stayed
 until its TTL. The release is now one atomic compare-and-delete
-(``delete_if_equals``): a Lua script on live Redis, the in-memory
-equivalent on fallback.
+(``delete_if_equals``): a WATCH/MULTI transaction on the live Redis client,
+the in-memory equivalent on fallback.
 
 Loads the shipped gatekeeper template modules in isolation with heavy deps
 stubbed, like tests/test_gatekeeper_internal_token_cache.py.
@@ -45,6 +45,10 @@ class _RedisError(Exception):
     pass
 
 
+class _WatchError(Exception):
+    pass
+
+
 def _load_redis_module() -> types.ModuleType:
     stubs = {
         "redis": types.ModuleType("redis"),
@@ -59,6 +63,7 @@ def _load_redis_module() -> types.ModuleType:
     aio.Redis = object  # type: ignore[attr-defined]
     aio.ConnectionError = _RedisError  # type: ignore[attr-defined]
     aio.TimeoutError = _RedisError  # type: ignore[attr-defined]
+    aio.WatchError = _WatchError  # type: ignore[attr-defined]
     stubs["redis"].asyncio = aio  # type: ignore[attr-defined]
     stubs["app.gatekeeper.config"].get_settings = lambda: types.SimpleNamespace()  # type: ignore[attr-defined]
     stubs["app.middleware.log_redaction"].redact_url = lambda url: url  # type: ignore[attr-defined]
@@ -147,19 +152,53 @@ def test_release_lock_leaves_the_lock_of_a_later_sign_in(gk_redis: Any) -> None:
     asyncio.run(run())
 
 
+class _LivePipeline:
+    """A Redis pipeline double: WATCH, GET, then MULTI/DELETE/EXECUTE."""
+
+    def __init__(self, client: _LiveClient) -> None:
+        self._client = client
+        self.queued: list[str] = []
+
+    async def __aenter__(self) -> _LivePipeline:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def watch(self, key: str) -> None:
+        self._client.events.append(("watch", key))
+        if self._client.error is not None:
+            raise self._client.error
+
+    async def get(self, key: str) -> str | None:
+        return self._client.data.get(key)
+
+    def multi(self) -> None:
+        self._client.events.append(("multi",))
+
+    def delete(self, key: str) -> None:
+        self.queued.append(key)
+
+    async def execute(self) -> list[int]:
+        if self._client.changed_meanwhile:
+            raise _WatchError
+        for key in self.queued:
+            self._client.data.pop(key, None)
+        return [len(self.queued)]
+
+
 class _LiveClient:
-    """A Redis client double that records ``eval`` and can fail on demand."""
+    """A Redis client double whose pipeline records the transaction."""
 
-    def __init__(self, result: int = 1, error: Exception | None = None) -> None:
-        self.calls: list[tuple[Any, ...]] = []
-        self._result = result
-        self._error = error
+    def __init__(self, data: dict[str, str] | None = None, error: Exception | None = None) -> None:
+        self.data = data or {}
+        self.error = error
+        self.changed_meanwhile = False
+        self.events: list[tuple[str, ...]] = []
 
-    async def eval(self, *args: Any) -> int:
-        self.calls.append(args)
-        if self._error is not None:
-            raise self._error
-        return self._result
+    def pipeline(self, transaction: bool = False) -> _LivePipeline:
+        assert transaction is True
+        return _LivePipeline(self)
 
 
 def _live(gk_redis: Any, client: _LiveClient) -> Any:
@@ -170,14 +209,26 @@ def _live(gk_redis: Any, client: _LiveClient) -> Any:
     return redis
 
 
-def test_delete_if_equals_runs_one_compare_and_delete_script_on_live_redis(gk_redis: Any) -> None:
+def test_delete_if_equals_is_one_watched_transaction_on_live_redis(gk_redis: Any) -> None:
     async def run() -> None:
-        client = _LiveClient(result=1)
+        client = _LiveClient({"lock": "mine"})
         redis = _live(gk_redis, client)
-        assert await redis.delete_if_equals("lock", "mine") == 1
-        assert client.calls == [(gk_redis._DELETE_IF_EQUALS, 1, "lock", "mine")]
-        client._result = 0
         assert await redis.delete_if_equals("lock", "other") == 0
+        assert client.data == {"lock": "mine"}
+        assert await redis.delete_if_equals("lock", "mine") == 1
+        assert client.data == {}
+        assert ("multi",) in client.events
+
+    asyncio.run(run())
+
+
+def test_delete_if_equals_deletes_nothing_when_the_key_changed_meanwhile(gk_redis: Any) -> None:
+    async def run() -> None:
+        client = _LiveClient({"lock": "mine"})
+        client.changed_meanwhile = True
+        redis = _live(gk_redis, client)
+        assert await redis.delete_if_equals("lock", "mine") == 0
+        assert client.data == {"lock": "mine"}
 
     asyncio.run(run())
 

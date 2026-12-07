@@ -39,12 +39,6 @@ _RECONNECT_ERRORS = (
     OSError,
 )
 
-# Atomic compare-and-delete: remove the key only while it still holds ARGV[1].
-_DELETE_IF_EQUALS = (
-    "if redis.call('get', KEYS[1]) == ARGV[1] then "
-    "return redis.call('del', KEYS[1]) end return 0"
-)
-
 
 # ╔═══════════════════════════════════════════════════════════════════════════╗
 # ║  In-Memory Store                                                        ║
@@ -601,16 +595,25 @@ class ResilientRedis:
     async def delete_if_equals(self, key: str, value: str) -> int:
         """Delete *key* only while it holds *value*, atomically.
 
-        Runs a Lua compare-and-delete on live Redis and the in-memory store's
-        equivalent on fallback. Returns 1 if the key was deleted, else 0.
+        On live Redis this is an optimistic transaction (``WATCH``/``MULTI``)
+        on the raw client: a change between the check and the delete aborts
+        it and nothing is deleted. The in-memory store does the same check on
+        fallback. Returns 1 if the key was deleted, else 0.
         """
         if self._using_redis:
             try:
-                return int(
-                    await self._redis_client.eval(  # type: ignore[union-attr]
-                        _DELETE_IF_EQUALS, 1, key, value
-                    )
-                )
+                async with self._redis_client.pipeline(  # type: ignore[union-attr]
+                    transaction=True
+                ) as pipe:
+                    try:
+                        await pipe.watch(key)
+                        if await pipe.get(key) != value:
+                            return 0
+                        pipe.multi()
+                        pipe.delete(key)
+                        return int((await pipe.execute())[0])
+                    except redis.WatchError:
+                        return 0
             except _RECONNECT_ERRORS as exc:
                 self._on_redis_failure(exc)
         return await self._memory.delete_if_equals(key, value)

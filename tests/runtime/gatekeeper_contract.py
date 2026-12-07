@@ -48,10 +48,15 @@ async def runtime(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(config, "_instance", cfg)
     redis = FakeRedis(decode_responses=True)
-    # All imports share this public Redis accessor.
+    # All imports share this public Redis accessor. Production returns a
+    # ResilientRedis, so the gatekeeper code under test gets the same wrapper
+    # (over the fake client) instead of a raw client with a wider API.
     from app.gatekeeper import redis as redis_module
 
-    redis_module.set_redis(redis)
+    resilient = redis_module.ResilientRedis("redis://unused")
+    resilient._redis_client = redis
+    resilient._using_redis = True
+    redis_module.set_redis(resilient)
     tenant_config.clear_config_cache()
     jwks.clear_jwks_cache()
 
