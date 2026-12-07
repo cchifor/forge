@@ -33,4 +33,5 @@ export {
   type HintFrame,
   type LiveFrame,
   type StatusFrame,
+  type UnsupportedHello,
 } from './protocol'
