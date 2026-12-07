@@ -912,8 +912,15 @@ async def _release_lock(redis: Any, lock: str, token: str) -> None:
     The holder may outlive the lock's TTL; a plain DELETE would then remove
     the lock of the next sign-in, and a third could create a second
     organization.
+
+    Best effort: this runs in a ``finally`` after the organization exists, and
+    the lock expires on its own, so a Redis error here must not turn the
+    sign-in into a 500 or mask the error that was already raised.
     """
-    await redis.delete_if_equals(lock, token)
+    try:
+        await redis.delete_if_equals(lock, token)
+    except Exception:
+        logger.warning("Could not release the own-organization lock", exc_info=True)
 
 
 async def _own_organization(tc: TenantConfig, claims: Mapping[str, Any]) -> str | None:

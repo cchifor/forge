@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import importlib.util
+import logging
 import sys
 import types
 from pathlib import Path
@@ -89,7 +90,7 @@ def _shipped_release_lock() -> Any:
     node = next(
         n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "_release_lock"
     )
-    namespace: dict[str, Any] = {"Any": Any}
+    namespace: dict[str, Any] = {"Any": Any, "logger": logging.getLogger("release-lock-test")}
     exec(compile(ast.Module([node], []), "routes.py", "exec"), namespace)  # noqa: S102
     return namespace["_release_lock"]
 
@@ -243,6 +244,21 @@ def test_delete_if_equals_falls_back_to_memory_when_redis_fails(gk_redis: Any) -
         assert redis._using_redis is False
 
     asyncio.run(run())
+
+
+def test_release_lock_never_raises_when_redis_fails(gk_redis: Any, caplog: Any) -> None:
+    """A release error must not turn a created organization into a 500."""
+
+    class _Broken:
+        async def delete_if_equals(self, key: str, value: str) -> int:
+            raise RuntimeError("redis is unhappy")
+
+    async def run() -> None:
+        await _shipped_release_lock()(_Broken(), "lock", "token-a")
+
+    with caplog.at_level(logging.WARNING, logger="release-lock-test"):
+        asyncio.run(run())
+    assert "Could not release the own-organization lock" in caplog.text
 
 
 def test_the_gatekeeper_no_longer_watches_through_a_resilient_pipeline() -> None:

@@ -1553,8 +1553,8 @@
       "sha256": "6404993354e48c3f"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/routes.py": {
-      "size": 55840,
-      "sha256": "7d2e16411929deb0"
+      "size": 56179,
+      "sha256": "ba661015224dc934"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/routes_jwks.py": {
       "size": 1839,
