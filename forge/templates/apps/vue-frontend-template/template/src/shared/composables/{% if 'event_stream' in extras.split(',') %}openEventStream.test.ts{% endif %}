@@ -342,17 +342,22 @@ describe('openEventStream', () => {
   })
 
   it.each([
-    ['online', 'Retry-After'],
-    ['online', 'retry:'],
-    ['a tab return', 'Retry-After'],
-    ['a tab return', 'retry:'],
-  ] as const)('keeps the jitter above a pending floor on %s (%s), so tabs given one floor spread out', async (resume, kind) => {
+    ['Retry-After', 'no resume'],
+    ['Retry-After', 'online'],
+    ['Retry-After', 'a tab return'],
+    ['retry:', 'no resume'],
+    ['retry:', 'online'],
+    ['retry:', 'a tab return'],
+    ['reconnect(20000)', 'no resume'],
+    ['reconnect(20000)', 'online'],
+    ['reconnect(20000)', 'a tab return'],
+  ] as const)('spreads a %s floor by the jitter its wait drew, with %s, so tabs given one floor spread out', async (kind, resume) => {
     const times: number[] = []
     for (const random of [0.1, 0.5, 0.9]) {
       const s = stream()
       fetchMock
         .mockReset()
-        .mockResolvedValueOnce(kind === 'retry:' ? s.response : reply(503, { 'Retry-After': '20' }))
+        .mockResolvedValueOnce(kind === 'Retry-After' ? reply(503, { 'Retry-After': '20' }) : s.response)
         .mockResolvedValueOnce(stream().response)
       vi.spyOn(Math, 'random').mockReturnValue(random)
       const start = Date.now()
@@ -366,12 +371,14 @@ describe('openEventStream', () => {
         s.end()
         await settle()
       }
-      // The floor is 20 s, and this tab's wait drew random × 10 s above it.
+      // What a bye asks of every tab it reaches at once.
+      if (kind === 'reconnect(20000)') handle!.reconnect(20_000)
+      // The floor is 20 s, and this tab's wait drew random × 10 s (the first backoff's ceiling) above it.
       expect(handle!.state).toBe('waiting')
       if (resume === 'online') {
         await vi.advanceTimersByTimeAsync(1000)
         window.dispatchEvent(new Event('online'))
-      } else {
+      } else if (resume === 'a tab return') {
         setVisibility('hidden')
         await vi.advanceTimersByTimeAsync(1000)
         expect(handle!.state).toBe('paused')
@@ -392,10 +399,12 @@ describe('openEventStream', () => {
   })
 
   it.each([
-    [60_000, 60_000],
-    [900_000, 600_000],
-  ])('waits a requested delay of %s ms for %s ms, past the policy cap, as a bye asks', async (requested, wait) => {
+    [60_000, 0, 60_000],
+    [900_000, 0, 600_000],
+    [900_000, 0.5, 600_500],
+  ])('waits a requested delay of %s ms (random %s) for %s ms: past the policy cap, held to 10 min, jitter on top', async (requested, random, wait) => {
     fetchMock.mockResolvedValueOnce(stream().response).mockResolvedValueOnce(stream().response)
+    vi.spyOn(Math, 'random').mockReturnValue(random)
     open({ reconnect: { baseMs: 1000, capMs: 30_000 } })
     await settle()
     handle!.reconnect(requested)
@@ -496,6 +505,18 @@ describe('openEventStream', () => {
     handle!.reconnect(3000)
     expect(states.at(-1)).toBe('waiting')
     await vi.advanceTimersByTimeAsync(3000)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a requested delay exact on a fixed schedule, which draws no jitter', async () => {
+    fetchMock.mockResolvedValueOnce(stream().response).mockResolvedValueOnce(stream().response)
+    vi.spyOn(Math, 'random').mockReturnValue(0.9)
+    open({ reconnect: { schedule: [2000, 5000] } })
+    await settle()
+    handle!.reconnect(3000)
+    await vi.advanceTimersByTimeAsync(2999)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 

@@ -318,21 +318,28 @@ it.each([['0', 500], ['60000', 60_000], ['4294967296', 600_000], ['9'.repeat(400
   },
 )
 
+/** A network whose first stream says hello and then `bye` with this `retry_ms`; later streams stay open. */
+function stubByeNetwork(retryMs: number) {
+  fake.uninstall()
+  const encoder = new TextEncoder()
+  const frames = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode('event: hello\ndata: {"v":1,"topics":["orders"],"heartbeat_s":15,"rotate_in_s":240}\n\n'))
+      controller.enqueue(encoder.encode(`event: bye\ndata: {"reason":"rotate","retry_ms":${retryMs}}\n\n`))
+    },
+  })
+  const headers = { 'Content-Type': 'text/event-stream' }
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(new Response(frames, { headers }))
+    .mockImplementation(async () => new Response(new ReadableStream<Uint8Array>(), { headers }))
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
 it.each([[60_000, 60_000], [900_000, 600_000]])(
   'waits a bye of %s ms for %s ms on the event_stream transport, past the 30 s backoff cap', async (retryMs, wait) => {
-    fake.uninstall()
-    const encoder = new TextEncoder()
-    const frames = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(encoder.encode('event: hello\ndata: {"v":1,"topics":["orders"],"heartbeat_s":15,"rotate_in_s":240}\n\n'))
-        controller.enqueue(encoder.encode(`event: bye\ndata: {"reason":"rotate","retry_ms":${retryMs}}\n\n`))
-      },
-    })
-    const headers = { 'Content-Type': 'text/event-stream' }
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response(frames, { headers }))
-      .mockImplementation(async () => new Response(new ReadableStream<Uint8Array>(), { headers }))
-    vi.stubGlobal('fetch', fetchMock)
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    const fetchMock = stubByeNetwork(retryMs)
     const { status } = start()
     await vi.advanceTimersByTimeAsync(0)
     expect(telemetry).toContainEqual({ kind: 'reconnect', cause: 'bye' })
@@ -343,6 +350,30 @@ it.each([[60_000, 60_000], [900_000, 600_000]])(
     expect(fetchMock).toHaveBeenCalledTimes(2)
   },
 )
+
+it('spreads the tabs one bye reaches above its retry_ms, never before it', async () => {
+  const times: number[] = []
+  for (const random of [0.1, 0.5, 0.9]) {
+    vi.spyOn(Math, 'random').mockReturnValue(random)
+    const fetchMock = stubByeNetwork(60_000)
+    const t0 = Date.now()
+    start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    for (let step = 0; step < 10 && fetchMock.mock.calls.length < 2; step += 1) {
+      await vi.advanceTimersToNextTimerAsync()
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const reconnectedAfter = Date.now() - t0
+    // The bye's 60 s, then random × the default backoff base (1 s).
+    expect(reconnectedAfter).toBeGreaterThanOrEqual(60_000)
+    expect(reconnectedAfter).toBe(60_000 + random * 1000)
+    times.push(reconnectedAfter)
+    live!.stop()
+  }
+  expect(new Set(times).size).toBe(times.length)
+})
 
 it.each([[0.00001, 500], [Number.MAX_VALUE, 600_000]])('bounds the heartbeat watchdog for %s seconds', (heartbeat, expected) => {
   start()

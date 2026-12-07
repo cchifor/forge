@@ -15,9 +15,10 @@
  *   twice the `heartbeat_s` its `hello` announced. A 401 or 403 backs off and
  *   calls no session endpoint.
  * - `bye` reconnects after its `retry_ms`, held to 500 ms–10 min whatever the
- *   backoff cap. A `hello` whose `v` is another protocol version, whatever its
- *   other fields, stops the stream until `enabled()` or `scope()` changes, and
- *   every query keeps polling.
+ *   backoff cap, plus a random part up to the backoff base (1 s), so the tabs
+ *   one `bye` reaches do not come back together. A `hello` whose `v` is another
+ *   protocol version, whatever its other fields, stops the stream until
+ *   `enabled()` or `scope()` changes, and every query keeps polling.
  *
  * Called in a component's setup or an effect scope, it stops with them;
  * otherwise call `stop()` (on sign-out, for one).
@@ -214,7 +215,8 @@ export function createLive(options: CreateLiveOptions): Live {
           case 'bye':
             telemetry({ kind: 'reconnect', cause: 'bye' })
             setState('reconnecting')
-            // The server's wait, held to 500 ms–10 min: the backoff cap does not shorten it.
+            // The server's wait, held to 500 ms–10 min: the backoff cap does not shorten it, and
+            // the transport adds up to the backoff base above it, so one `bye` spreads its tabs.
             source?.reconnect(clampStreamDelay(frame.retry_ms))
             return
         }

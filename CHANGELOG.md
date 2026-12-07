@@ -20,7 +20,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   and `Retry-After` is cleared before error callbacks can reconnect. Neither going back `online` nor a return to a
   visible tab reconnects before such a floor, or a delay given to `reconnect()` (a `bye`'s), ends, and while the floor
   is pending both keep the jitter the wait drew above it, so tabs given one `Retry-After` do not reconnect together. A
-  delay given to `reconnect()` is held to 500 ms–10 min whatever the policy's cap. With a fixed
+  delay given to `reconnect()` is held to 500 ms–10 min whatever the policy's cap; under a backoff policy a random part
+  up to the policy's base (1 s by default) comes on top, so the tabs one `bye` reaches spread out, while a fixed
+  schedule waits the delay exactly. With a fixed
   schedule (`useEventStream`'s 2, 5 and 10 s), a stream restores the budget only after staying open 60 s, so a server
   that answers and closes at once spends it and stops; a tab that hides and shows restores none of it. Every `data:`
   line counts toward the event bound;
@@ -31,8 +33,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   ([ADR-016](docs/architecture-decisions/ADR-016-a-live-query-extra-for-the-vue-template.md)).
 - New `live_query` extra (`app-shell`, needs `event_stream`): `src/shared/live/` with the version-1 protocol
   (`hello`, `hint`, `status`, `gap`, `bye`; a `hello` whose `v` is not 1 stops the stream whatever its other fields,
-  and a `bye` waits its `retry_ms` up to 10 min, past the 30 s backoff cap), `createLive` (one stream per
-  application, keyed by tenant scope),
+  and a `bye` waits its `retry_ms` up to 10 min, past the 30 s backoff cap, plus up to 1 s of jitter), `createLive`
+  (one stream per application, keyed by tenant scope),
   `liveQuery(options, { topics, ids?, reconcile? })`, which merges `{ live }` into a query's `meta`, a bridge that
   re-reads a matching query while it polls in a visible tab (debounced, at least 5 s apart, never cancelling a read;
   a query with `reconcile: true` and no configured interval also re-reads on `hello` and `gap` and makes up a read

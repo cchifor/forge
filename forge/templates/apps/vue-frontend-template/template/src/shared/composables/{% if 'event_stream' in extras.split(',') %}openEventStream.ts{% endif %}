@@ -20,7 +20,9 @@
  *   floor of a `retry:`, `Retry-After` or `reconnect(delayMs)` wait ends; while
  *   that floor is pending it keeps the jitter the wait drew above it, so tabs
  *   given one `Retry-After` do not reconnect together. `reconnect(delayMs)`
- *   waits 500 ms to 10 min, whatever the policy's cap.
+ *   holds its delay to 500 ms–10 min, whatever the policy's cap; with a
+ *   `ReconnectPolicy` a random part up to `baseMs` comes on top, so tabs given
+ *   one `bye` spread out, and with a fixed schedule it waits the delay exactly.
  * - **401 and 403.** They back off like any failure. The transport never
  *   calls a session endpoint, never refreshes a token and never signs anyone
  *   out: the application's own requests stay the only path that does.
@@ -67,7 +69,7 @@ export interface EventStreamError {
 
 /** Unbounded reconnects with full-jitter exponential backoff. */
 export interface ReconnectPolicy {
-  /** Ceiling of the first delay. Default 1 000 ms. */
+  /** Ceiling of the first delay, and of the jitter above a delay given to reconnect(). Default 1 000 ms. */
   baseMs?: number
   /** Ceiling of backoff and the retry floor separately. Default 30 000 ms. */
   capMs?: number
@@ -115,8 +117,9 @@ export interface EventStreamHandle {
   readonly lastEventId: string
   /**
    * Drop the connection; omitted delay means now, supplied delays (even 0) are held to
-   * 500 ms–10 min, whatever the policy's cap. Neither `online` nor a return to the tab
-   * connects before a supplied delay ends.
+   * 500 ms–10 min, whatever the policy's cap. With a `ReconnectPolicy`, a random part up to
+   * `baseMs` comes on top; a fixed schedule waits the delay exactly. Neither `online` nor a
+   * return to the tab connects before a supplied delay ends, and both keep that random part.
    */
   reconnect(delayMs?: number): void
   /** Change the idle watchdog, for example to twice the server's announced heartbeat. */
@@ -229,15 +232,17 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
     }
   }
 
+  /** The policy's ceiling for the n-th failure in a row (0: the first). */
+  const backoffCeiling = (n: number) =>
+    Math.min(jitter!.capMs ?? 30_000, (jitter!.baseMs ?? 1000) * 2 ** Math.min(n, 30))
+
   const backoff = (): number | null => {
     if (schedule) {
       const delay = schedule[failures]
       failures += 1
       return delay ?? null
     }
-    const base = jitter!.baseMs ?? 1000
-    const cap = jitter!.capMs ?? 30_000
-    const ceiling = Math.min(cap, base * 2 ** Math.min(failures, 30))
+    const ceiling = backoffCeiling(failures)
     failures += 1
     return Math.random() * ceiling
   }
@@ -452,8 +457,11 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
         // A requested delay (a `bye`'s) is a floor too: `online` and a tab return wait it out.
         // The policy's cap bounds backoff, not this: it is held to 500 ms–10 min only.
         const delay = clampStreamDelay(delayMs)
+        // One `bye` can reach every tab at once: under a policy, the first backoff's draw (up to
+        // `baseMs`) spreads them above it. A fixed schedule draws no jitter and waits the delay.
+        floorJitterMs = jitter ? Math.random() * backoffCeiling(0) : 0
         floorDueAt = Date.now() + delay
-        scheduleConnect(delay)
+        scheduleConnect(delay + floorJitterMs)
       } else void connect()
       // From `error` in a hidden tab, too, the stream closes after the hidden delay.
       pauseWhenHidden()

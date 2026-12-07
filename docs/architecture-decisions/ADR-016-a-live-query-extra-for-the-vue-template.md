@@ -65,7 +65,12 @@ channel, and its own docstring rules out a shared multi-tenant bus.
      Server reconnect delays have a 500 ms floor. `retry:` is capped by the
      policy (30 s by default), itself bounded to 500 ms–10 min; `bye.retry_ms`,
      like any delay given to `reconnect()`, is held to 500 ms–10 min whatever
-     the policy's cap, in `createLive` and in the transport.
+     the policy's cap, in `createLive` and in the transport. One `bye` can
+     reach every tab at once, so under a backoff policy the transport adds the
+     first backoff's draw above that delay: a random part up to the policy's
+     base (1 s by default), never before the delay and at most 10 min plus the
+     base. With a fixed schedule, which draws no jitter anywhere, it waits the
+     delay exactly.
      The floor is capped before adding jitter, so the spread survives at the
      ceiling: `retry:` waits at most twice the policy cap (60 s by default).
      `Retry-After` caps its floor at 10 min, then adds jitter up to the policy

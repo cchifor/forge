@@ -256,7 +256,8 @@ files: nothing generated imports them, and the project composes them.
   comment within `heartbeat_s`. Unknown events are ignored; a `hello` whose `v`
   is another version stops the stream whatever its other fields, and the queries
   keep polling. A `bye` waits its `retry_ms`, held to 500 ms–10 min, past the
-  30 s backoff cap.
+  30 s backoff cap, plus a random part up to the backoff base (1 s), so the tabs
+  one `bye` reaches do not reconnect together.
 - **The bridge.** A hint re-reads a query whose key starts with the scope, whose
   `liveQuery` declaration lists the topic (and whose ids, if any, meet the hint's),
   while one of its enabled observers polls in a visible tab: through that observer, as its
