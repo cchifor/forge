@@ -19,12 +19,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   waits at most twice the policy cap, `Retry-After` at most 10 min plus that cap (60 s and 10 min 30 s by default),
   and `Retry-After` is cleared before error callbacks can reconnect. Neither going back `online` nor a return to a
   visible tab reconnects before such a floor, or a delay given to `reconnect()` (a `bye`'s), ends, and while the floor
-  is pending both keep the jitter the wait drew above it, so tabs given one `Retry-After` do not reconnect together. A
-  delay given to `reconnect()` is held to 500 ms–10 min whatever the policy's cap; under a backoff policy a random part
-  up to the policy's base (1 s by default) comes on top, so the tabs one `bye` reaches spread out, while a fixed
-  schedule waits the delay exactly. With a fixed
-  schedule (`useEventStream`'s 2, 5 and 10 s), a stream restores the budget only after staying open 60 s, so a server
-  that answers and closes at once spends it and stops; a tab that hides and shows restores none of it. Every `data:`
+  is pending both keep the jitter the wait drew above it. Many tabs can get one `Retry-After` or one `bye` at once, so
+  such a wait is due at its floor plus the jitter it drew above it; neither going back `online` nor a return to the
+  tab connects before then, even after the floor itself has ended. A `retry:` floor is the stream's own: once it has
+  ended, going back `online` may shorten the backoff's jitter above it, and a return to the tab connects at once. A
+  delay given to `reconnect()` is held to 500 ms–10 min whatever the policy's cap; under a backoff policy a random
+  part up to the first backoff's ceiling, `min(baseMs, capMs)` (1 s by default), comes on top, so the tabs one `bye`
+  reaches spread out, while a fixed schedule waits the delay exactly. With a fixed schedule (`useEventStream`'s 2, 5
+  and 10 s), a stream restores the budget only after staying open 60 s, so a server that answers and closes at once
+  spends it and stops; a tab that hides and shows restores none of it. Every `data:`
   line counts toward the event bound;
   id-only blocks and empty `id:` resets update the reconnect cursor and, on this transport, `useEventStream`'s
   `lastEventId`. `useEventStream` runs on it only when an option asks
