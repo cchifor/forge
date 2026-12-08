@@ -57,6 +57,12 @@ workloads:
       minReplicas: 2
       maxReplicas: 10
       targetCPUUtilizationPercentage: 70
+      # autoscaling/v2 metrics (Resource, ContainerResource, Pods, Object, External), added after the CPU target.
+      # Pods, Object and External need a metrics adapter serving them (prometheus-adapter, KEDA): while the HPA
+      # cannot read one of its metrics it still scales up on the others but never scales down.
+      metrics: []
+      # autoscaling/v2 behavior: scaleUp/scaleDown stabilization windows and policies
+      behavior: {}
     # Non-secret env -> ConfigMap (templates/configmap.yaml).
     env:
 {%- if be.language == "python" %}

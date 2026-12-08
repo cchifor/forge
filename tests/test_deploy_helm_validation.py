@@ -1103,6 +1103,59 @@ def test_the_optional_objects_follow_their_values(user_api: Path) -> None:
     assert "minAvailable" not in budget
 
 
+_CPU_METRIC = {
+    "type": "Resource",
+    "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": 70}},
+}
+_PODS_METRIC = {
+    "type": "Pods",
+    "pods": {
+        "metric": {"name": "example_streams_open"},
+        "target": {"type": "AverageValue", "averageValue": "1000"},
+    },
+}
+_SCALE_DOWN = {
+    "scaleDown": {
+        "stabilizationWindowSeconds": 600,
+        "policies": [{"type": "Pods", "value": 1, "periodSeconds": 300}],
+    }
+}
+
+
+def test_the_hpa_adds_metrics_and_behavior_only_when_set(user_api: Path) -> None:
+    default = _render_named(user_api, "user-api")[("HorizontalPodAutoscaler", "user-api")]["spec"]
+    assert default["metrics"] == [_CPU_METRIC]
+    assert "behavior" not in default
+    everything = _render_named(
+        user_api, "user-api", "-f", str(user_api / "ci" / "everything-values.yaml")
+    )[("HorizontalPodAutoscaler", "user-api")]["spec"]
+    assert everything["metrics"] == [_CPU_METRIC, _PODS_METRIC]
+    assert everything["behavior"] == _SCALE_DOWN
+    frontend = user_api.parent / "frontend"
+    fe = _render_named(frontend, "frontend", "-f", str(frontend / "ci" / "everything-values.yaml"))[
+        ("HorizontalPodAutoscaler", "frontend")
+    ]["spec"]
+    assert fe["metrics"] == [_CPU_METRIC, _PODS_METRIC]
+    assert fe["behavior"] == _SCALE_DOWN
+
+    umbrella = _gen_chart(**dict(_scenarios())["multi_py_node_vue_keycloak"])
+    hpas = {
+        d["metadata"]["name"]: d["spec"]
+        for d in _template(
+            umbrella,
+            "--set-json",
+            f"workloads.user-api.autoscaling.metrics={json.dumps([_PODS_METRIC])}",
+            "--set-json",
+            f"workloads.user-api.autoscaling.behavior={json.dumps(_SCALE_DOWN)}",
+        )
+        if d["kind"] == "HorizontalPodAutoscaler"
+    }
+    assert hpas["rel-user-api"]["metrics"] == [_CPU_METRIC, _PODS_METRIC]
+    assert hpas["rel-user-api"]["behavior"] == _SCALE_DOWN
+    assert hpas["rel-billing"]["metrics"] == [_CPU_METRIC]
+    assert "behavior" not in hpas["rel-billing"]
+
+
 def test_helm_test_pods_check_the_services(user_api: Path) -> None:
     for chart, url in (
         (user_api, "http://user-api:8001/api/v1/health/ready"),

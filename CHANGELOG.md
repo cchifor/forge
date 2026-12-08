@@ -109,6 +109,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - The two setups are one template now: a `crud-app` on Nuxt UI generated without the `msw` extra no longer imports
   `@/shared/mocks/node`, which only renders with that extra.
 
+### Helm charts: HPA `autoscaling.metrics` and `autoscaling.behavior`
+
+- The backend and frontend charts, and each workload of the single chart, take `autoscaling.metrics`, autoscaling/v2
+  metrics (`Resource`, `ContainerResource`, `Pods`, `Object` or `External`) rendered after the CPU target, and
+  `autoscaling.behavior`, rendered as the HPA's `behavior` (scale-up and scale-down stabilization windows and
+  policies). A service whose load is not CPU, such as open streams, can scale on its own metric and scale in slowly.
+  A `Pods`, `Object` or `External` metric needs a metrics adapter serving it (prometheus-adapter, KEDA): while the
+  HPA cannot read one of its metrics it still scales up on the others but never scales down. Empty by default: the
+  rendered HPAs are unchanged and scale on CPU alone.
+
 ### Per-service charts: `externalSecret.template`
 
 - The backend and gatekeeper charts take `externalSecret.template` and render it as the ExternalSecret's
