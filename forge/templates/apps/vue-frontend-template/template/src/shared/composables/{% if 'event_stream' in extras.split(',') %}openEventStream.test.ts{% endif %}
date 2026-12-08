@@ -628,12 +628,10 @@ describe('openEventStream', () => {
 
   it.each([
     ['Retry-After', 'a tab return'],
-    ['retry:', 'a tab return'],
     ['reconnect(20000)', 'a tab return'],
     ['Retry-After', 'online'],
-    ['retry:', 'online'],
     ['reconnect(20000)', 'online'],
-  ] as const)('keeps the rest of the jitter above a %s floor on %s after the floor, until the wait is due', async (kind, resume) => {
+  ] as const)('keeps the rest of the jitter above a shared %s floor on %s after the floor, until the wait is due', async (kind, resume) => {
     const s = stream()
     fetchMock
       .mockResolvedValueOnce(kind === 'Retry-After' ? reply(503, { 'Retry-After': '20' }) : s.response)
@@ -644,11 +642,7 @@ describe('openEventStream', () => {
       visibleOnly: { hiddenDelayMs: 1000 },
     })
     await settle()
-    if (kind === 'retry:') {
-      s.push('retry: 20000\n\n')
-      s.end()
-      await settle()
-    }
+    // What a bye asks of every tab it reaches at once.
     if (kind === 'reconnect(20000)') handle!.reconnect(20_000)
     // The floor is 20 s and the wait drew 0.5 × 10 s above it: it is due at 25 s.
     if (resume === 'a tab return') {
@@ -667,6 +661,40 @@ describe('openEventStream', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
     await vi.advanceTimersByTimeAsync(1)
     expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(states.at(-1)).toBe('open')
+  })
+
+  it.each(['online', 'a tab return'] as const)("lets %s cut the jitter above the stream's own retry: floor once the floor has ended", async (resume) => {
+    const s = stream()
+    fetchMock.mockResolvedValueOnce(s.response).mockResolvedValueOnce(stream().response)
+    vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    const { states } = open({
+      reconnect: { baseMs: 10_000, capMs: 30_000, onlineJitterMs: 3000 },
+      visibleOnly: { hiddenDelayMs: 1000 },
+    })
+    await settle()
+    s.push('retry: 20000\n\n')
+    s.end()
+    await settle()
+    // The floor is 20 s and the backoff drew 0.5 × 10 s above it: the wait is due at 25 s.
+    if (resume === 'a tab return') {
+      setVisibility('hidden')
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(states.at(-1)).toBe('paused')
+      await vi.advanceTimersByTimeAsync(21_000)
+      setVisibility('visible')
+      // At 22 s the floor has ended: the tab connects at once.
+      await settle()
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } else {
+      await vi.advanceTimersByTimeAsync(22_000)
+      window.dispatchEvent(new Event('online'))
+      // At 22 s the floor has ended: online reconnects within its 3 s (0.5 × 3 s), before the 25 s.
+      await vi.advanceTimersByTimeAsync(1499)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    }
     expect(states.at(-1)).toBe('open')
   })
 

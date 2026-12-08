@@ -16,14 +16,17 @@
  *   interrupts keeps its last `retry:` as a capped floor plus jitter (at most
  *   twice the policy cap). `Retry-After` caps its floor at 10 minutes, then adds
  *   jitter up to the policy cap. Capping the floor preserves the random spread.
- *   Going back `online` reconnects within `onlineJitterMs`, but never before a
- *   `retry:`, `Retry-After` or `reconnect(delayMs)` wait is due: its floor and
- *   the jitter the wait drew above it, kept after the floor itself ends, so tabs
- *   given one `Retry-After` do not reconnect together. `reconnect(delayMs)`
- *   holds its delay to 500 ms–10 min, whatever the policy's cap; with a
- *   `ReconnectPolicy` a random part up to the first backoff's ceiling,
- *   `min(baseMs, capMs)`, comes on top, so tabs given one `bye` spread out, and
- *   with a fixed schedule it waits the delay exactly.
+ *   Going back `online` reconnects within `onlineJitterMs`, but never before the
+ *   floor of a `retry:`, `Retry-After` or `reconnect(delayMs)` wait ends, and
+ *   while that floor is pending it keeps the jitter the wait drew above it.
+ *   Many tabs can get one `Retry-After` or one `bye` at once, so such a wait is
+ *   due at its floor plus that jitter, and going back `online` never connects
+ *   before then, even after the floor itself has ended. A `retry:` floor is
+ *   the stream's own: once it has ended, `online` may shorten the jitter, which
+ *   is the backoff's draw. `reconnect(delayMs)` holds its delay to 500 ms–10 min,
+ *   whatever the policy's cap; with a `ReconnectPolicy` a random part up to the
+ *   first backoff's ceiling, `min(baseMs, capMs)`, comes on top, so tabs given
+ *   one `bye` spread out, and with a fixed schedule it waits the delay exactly.
  * - **401 and 403.** They back off like any failure. The transport never
  *   calls a session endpoint, never refreshes a token and never signs anyone
  *   out: the application's own requests stay the only path that does.
@@ -33,12 +36,13 @@
  *   raised to the 500 ms floor by `clampStreamDelay`; an omitted reconnect
  *   delay connects immediately, and a zero idle timeout disables the watchdog.
  * - **Hidden tab.** With `visibleOnly`, the stream closes after the tab stays
- *   hidden `hiddenDelayMs` and opens again when it is visible, once a `retry:`,
- *   `Retry-After` or `reconnect(delayMs)` wait it interrupted is due: the rest of
- *   its floor and of the jitter drawn above it, or of the jitter alone when the
- *   floor ended while the tab was hidden. A fixed schedule goes on where it was,
- *   and a stream stopped after it (`error`) stays stopped until the caller
- *   reconnects.
+ *   hidden `hiddenDelayMs` and opens again when it is visible, after the rest of
+ *   a `retry:`, `Retry-After` or `reconnect(delayMs)` floor it interrupted and
+ *   the jitter drawn above it. After a `Retry-After` or `reconnect(delayMs)`
+ *   floor that ended while the tab was hidden, it still waits out the rest of
+ *   that jitter; after a `retry:` floor that ended, it opens at once. A fixed
+ *   schedule goes on where it was, and a stream stopped after it (`error`)
+ *   stays stopped until the caller reconnects.
  */
 import {
   createEventStreamParser,
@@ -193,10 +197,16 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
   // When the floor of the pending wait (`retry:`, `Retry-After` or a delay given
   // to reconnect()) ends, or 0 when the wait has none.
   let floorDueAt = 0
-  // The random part that wait drew above its floor. Neither `online` nor a return
-  // to the tab connects before the floor and this part are over, even when the
-  // floor ended first: tabs given one `Retry-After` must not reconnect together.
+  // The random part that wait drew above its floor. While the floor is pending,
+  // neither `online` nor a return to the tab connects before the floor and this
+  // part are over.
   let floorJitterMs = 0
+  // Whether that floor is one many tabs may get at once (`Retry-After`, a delay
+  // given to reconnect(), a `bye`'s): then its jitter outlasts the floor too, so
+  // those tabs do not reconnect together the moment it ends. A `retry:` floor's
+  // jitter is the stream's own backoff, which `online` may shorten once the floor
+  // has ended.
+  let floorShared = false
   // Each connection attempt has its own token: a late continuation of an
   // aborted attempt sees a newer token and stops.
   let attempt = 0
@@ -284,17 +294,22 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
     floorDueAt = held ? Date.now() + held : 0
     // A fixed schedule's delay is no jitter: a resume waits out the floor alone, as before.
     floorJitterMs = held && jitter ? above : 0
+    // A `Retry-After` reaches every tab the server refuses at once; a `retry:` alone is this stream's.
+    floorShared = retryAfter !== undefined
     scheduleConnect(held ? held + above : delay)
   }
 
   /**
-   * The time left until a wait with a floor is due, the floor plus the jitter drawn above it,
-   * or null without such a wait or once it is due. The jitter is kept after the floor ends.
+   * The time left until a wait with a floor is due (its floor plus the jitter drawn above it),
+   * or null without one. A shared floor's wait (`Retry-After`, reconnect(delay)) keeps its
+   * jitter after the floor ends; a `retry:` floor's is null once the floor has ended.
    */
   const floorWait = (): number | null => {
     if (!floorDueAt) return null
-    const rest = floorDueAt + floorJitterMs - Date.now()
-    return rest > 0 ? rest : null
+    const rest = floorDueAt - Date.now()
+    if (rest <= 0 && !floorShared) return null
+    const left = rest + floorJitterMs
+    return left > 0 ? left : null
   }
 
   const resolveHeaders = async (): Promise<Record<string, string>> => {
@@ -353,6 +368,7 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
     reconnectTimer = clear(reconnectTimer)
     floorDueAt = 0
     floorJitterMs = 0
+    floorShared = false
     abortAttempt()
     const token = attempt
     controller = new AbortController()
@@ -463,14 +479,16 @@ export function openEventStream(options: OpenEventStreamOptions): EventStreamHan
       failures = 0
       floorDueAt = 0
       floorJitterMs = 0
+      floorShared = false
       if (delayMs !== undefined) {
         // A requested delay (a `bye`'s) is a floor too: `online` and a tab return wait it out.
         // The policy's cap bounds backoff, not this: it is held to 500 ms–10 min only.
         const delay = clampStreamDelay(delayMs)
         // One `bye` can reach every tab at once: under a policy, the first backoff's draw (up to
-        // `min(baseMs, capMs)`) spreads them above it. A fixed schedule draws no jitter and waits
-        // the delay.
+        // `min(baseMs, capMs)`) spreads them above it, and they keep it after the delay too. A
+        // fixed schedule draws no jitter and waits the delay.
         floorJitterMs = jitter ? Math.random() * backoffCeiling(0) : 0
+        floorShared = true
         floorDueAt = Date.now() + delay
         scheduleConnect(delay + floorJitterMs)
       } else void connect()

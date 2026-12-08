@@ -244,10 +244,13 @@ files: nothing generated imports them, and the project composes them.
   jitter, preserving spread at the ceiling: `retry:` waits at most twice the
   policy cap (60 s by default); `Retry-After` waits at most 10 min plus that cap
   (10 min 30 s by default, up to 20 min). Fixed-schedule added delays are capped
-  at 10 min too. Until such a wait is due, its floor and the jitter drawn above
-  it, going back `online` or returning to the tab keeps that jitter, after the
-  floor itself has ended too, so tabs given one `Retry-After` do not reconnect
-  together. The idle watchdog also bounds connection setup.
+  at 10 min too. While such a floor is pending, going back `online` or returning
+  to the tab keeps the jitter drawn above it. A `Retry-After` or `bye` wait,
+  which many tabs can get at once, is due at its floor plus the jitter it drew
+  above it; neither going back `online` nor returning to the tab connects before
+  then, even after the floor itself has ended. Once a `retry:` floor, the
+  stream's own, has ended, both may cut its jitter short. The idle watchdog also
+  bounds connection setup.
   `clampStreamDelay` raises nonzero idle timeouts and `reconnect(0)` to 500 ms;
   zero disables the idle watchdog, and `reconnect()` connects immediately.
   On this transport, `lastEventId` follows id-only blocks and empty `id:` resets.

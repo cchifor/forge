@@ -661,12 +661,12 @@
       "sha256": "58176f0d3a65b647"
     },
     "apps/frontend/src/shared/composables/openEventStream.test.ts": {
-      "size": 34747,
-      "sha256": "e5e8695208d6ef3b"
+      "size": 36112,
+      "sha256": "aa4cec0393326b50"
     },
     "apps/frontend/src/shared/composables/openEventStream.ts": {
-      "size": 19487,
-      "sha256": "c7635c02a749a748"
+      "size": 20594,
+      "sha256": "da89ead04c38b695"
     },
     "apps/frontend/src/shared/composables/useApiClient.ts": {
       "size": 160,
