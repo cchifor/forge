@@ -5,6 +5,7 @@
 - Date: 2026-12-08
 - Scope: the gatekeeper template's `src/app/gatekeeper/ratelimit.py`,
   `src/app/gatekeeper/routes.py` (`/auth`), `src/app/gatekeeper/metrics.py`,
+  `src/app/gatekeeper/redis.py` (the fallback and reconnection counters),
   `src/app/core/errors.py` and its `README.md`
 - Related: [[ADR-002]] (ports and adapters), [[ADR-004]] (module-level
   registries)
@@ -41,7 +42,7 @@ counts refused requests too.
    class RateLimitSubject:
        tenant_id: str             # the verified tenant: the session's, the key's, the bypass's
        auth_method: str           # "jwt", "api_key" or "test_bypass"
-       claims: Mapping[str, Any]  # the verified payload (jwt), or the check's synthetic one; read-only
+       claims: Mapping[str, Any]  # the verified payload (jwt), or the check's synthetic one; a read-only deep copy
        host: str                  # the forwarded host
        default_limit: int         # the host's rate_limit
 
@@ -62,7 +63,11 @@ counts refused requests too.
 
    - Each of `/auth`'s four call sites (a session, the refresh path, an API key,
      the test bypass) builds the subject from what it has verified. The refresh
-     path uses the new token's payload.
+     path uses the new token's payload. Every site passes the host `/auth`
+     resolved its configuration from.
+   - The subject's claims are a read-only deep copy. The call sites mint the
+     internal token from the same payload after the key function returns, so
+     nothing a key function does to the claims can change that token.
    - The default, `tenant_key`, is `RateLimitKey(subject.tenant_id)`: the same
      Redis key, commands, quota and decision as before.
 2. **A project registers its function from its composition root**, at import

@@ -10,7 +10,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - `/auth`'s limiter takes its key, and optionally its limit, from a function the project registers from its
   composition root (`app.gatekeeper.ratelimit.set_rate_limit_key`): a `RateLimitSubject` (the verified tenant, the
   auth method, the verified claims, the host, the host's limit) in, a `RateLimitKey(key, limit=None, name="tenant")`
-  out, counted under `ratelimit:<key>:<window>`. A key function may be async. `RateLimitIdentityError` answers 403
+  out, counted under `ratelimit:<key>:<window>`. The subject's claims are a read-only deep copy (nested mappings
+  read-only, lists as tuples), so a key function cannot change the payload the internal token is minted from. A key
+  function may be async. `RateLimitIdentityError` answers 403
   `{"code": "rate_limit_identity"}`; any other failure is a 500, never an admission; a zero or negative limit is
   refused when the key is built. `set_rate_limit_key(None)` restores the default, `tenant_key`
   ([ADR-017](docs/architecture-decisions/ADR-017-a-rate-limit-key-port-for-the-gatekeeper.md)).
