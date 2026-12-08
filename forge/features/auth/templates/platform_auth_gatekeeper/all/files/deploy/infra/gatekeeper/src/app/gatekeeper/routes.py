@@ -45,7 +45,11 @@ from app.gatekeeper.helpers import (
     validate_state,
 )
 from app.gatekeeper.jwks import verify_token
-from app.gatekeeper.metrics import RATE_LIMIT_REJECTIONS, AuthMetricsRecorder
+from app.gatekeeper.metrics import (
+    RATE_LIMIT_DECISIONS,
+    RATE_LIMIT_REJECTIONS,
+    AuthMetricsRecorder,
+)
 from app.gatekeeper.oidc import end_session, exchange_code, refresh_tokens
 from app.gatekeeper.organizations import login_scope, uses_organizations, valid_alias
 
@@ -62,7 +66,13 @@ from app.gatekeeper.oidc_pkce import (
     nonces_equal,
     pkce_challenge_s256,
 )
-from app.gatekeeper.ratelimit import enforce_rate_limit, get_tenant_quota
+from app.gatekeeper.ratelimit import (
+    RateLimitIdentityError,
+    RateLimitSubject,
+    enforce_rate_limit,
+    get_tenant_quota,
+    resolve_rate_limit_key,
+)
 from app.gatekeeper.redis import get_redis
 from app.gatekeeper.tenant_config import (
     TenantConfig,
@@ -529,23 +539,47 @@ async def switch_organization(
 
 
 async def _check_rate_limit(
-    tenant: str,
-    default_limit: int,
+    subject: RateLimitSubject,
     metrics: AuthMetricsRecorder,
 ) -> dict[str, str]:
-    """Enforce the rate limit of *tenant*; record metrics and re-raise on 429.
+    """Enforce the rate limit of *subject*'s key; record metrics and re-raise.
 
-    *tenant* is the verified tenant id (the session's, or the API key's), so
-    every host a tenant signs in on shares its quota and ``tenant_tier:<id>``
-    applies to it.
+    *subject* holds what the caller has verified. The registered key function
+    (``ratelimit.set_rate_limit_key``) picks the bucket; the default is the
+    verified tenant (the session's, or the API key's), so every host a tenant
+    signs in on shares its quota and ``tenant_tier:<id>`` applies to it.
+    A ``RateLimitIdentityError`` is counted and re-raised (``auth`` answers
+    403); a 429 is counted and re-raised.
     """
     try:
-        quota = await get_tenant_quota(tenant, default_limit)
-        return await enforce_rate_limit(tenant, quota)
+        key = await resolve_rate_limit_key(subject)
+    except RateLimitIdentityError as exc:
+        logger.warning(
+            "Rate-limit identity refused for tenant=%s method=%s: %s",
+            subject.tenant_id,
+            subject.auth_method,
+            exc,
+        )
+        metrics.record("rate_limit_identity")
+        RATE_LIMIT_DECISIONS.labels(key=exc.name, decision="identity_refused").inc()
+        raise
+    try:
+        if key.limit is None:
+            quota = await get_tenant_quota(subject.tenant_id, subject.default_limit)
+        else:
+            quota = key.limit
+        headers = await enforce_rate_limit(key.key, quota, name=key.name)
     except HTTPException:
         metrics.record("rate_limited")
-        RATE_LIMIT_REJECTIONS.labels(tenant_id=tenant).inc()
+        RATE_LIMIT_REJECTIONS.labels(tenant_id=subject.tenant_id).inc()
+        RATE_LIMIT_DECISIONS.labels(key=key.name, decision="refused").inc()
         raise
+    RATE_LIMIT_DECISIONS.labels(key=key.name, decision="admitted").inc()
+    return headers
+
+
+def _rate_limit_identity_refused() -> Response:
+    return JSONResponse(status_code=403, content={"code": "rate_limit_identity"})
 
 
 @router.get("/auth")
@@ -564,9 +598,18 @@ async def auth(request: Request) -> Response:
     Both tracks inject the **same** ``X-Gatekeeper-*`` identity headers
     so downstream services are auth-method-agnostic.
 
-    After successful authentication, tenant-level rate limiting is enforced
-    via a Redis fixed-window counter.
+    After successful authentication, rate limiting is enforced via a Redis
+    fixed-window counter, keyed by the registered rate-limit key function
+    (the verified tenant by default). A key function's
+    ``RateLimitIdentityError`` answers 403 ``{"code": "rate_limit_identity"}``.
     """
+    try:
+        return await _auth(request)
+    except RateLimitIdentityError:
+        return _rate_limit_identity_refused()
+
+
+async def _auth(request: Request) -> Response:
     cfg = get_settings()
 
     # 1. Resolve tenant
@@ -599,8 +642,6 @@ async def auth(request: Request) -> Response:
             metrics.record("invalid_key")
             return Response(status_code=401, content="Invalid API Key")
 
-        rate_headers = await _check_rate_limit(record.tenant_id, tc.rate_limit, metrics)
-        metrics.record("success")
         key_payload = _synthetic_keycloak_payload(
             user_id=f"api-key:{record.key_id}",
             email=f"{record.name}@api-key",
@@ -611,6 +652,17 @@ async def auth(request: Request) -> Response:
         )
         key_payload["scope"] = " ".join(record.scopes)
         key_payload["exp"] = min(key_payload["exp"], record.expires_at)
+        rate_headers = await _check_rate_limit(
+            RateLimitSubject(
+                tenant_id=record.tenant_id,
+                auth_method="api_key",
+                claims=key_payload,
+                host=hostname,
+                default_limit=tc.rate_limit,
+            ),
+            metrics,
+        )
+        metrics.record("success")
         internal_token = await _mint_internal_token(
             request,
             keycloak_payload=key_payload,
@@ -642,18 +694,28 @@ async def auth(request: Request) -> Response:
                 hmac.compare_digest(test_token, cfg.test_bypass_token)
                 and tenant in allowed_tenants
             ):
-                rate_headers = await _check_rate_limit(tenant, tc.rate_limit, metrics)
+                bypass_payload = _synthetic_keycloak_payload(
+                    user_id="sentinel-test-runner",
+                    email="sentinel@internal.test",
+                    roles=["tester"],
+                    tenant_id=tenant,
+                    auth_method_label="test-bypass",
+                    jti_subject=tenant,
+                )
+                rate_headers = await _check_rate_limit(
+                    RateLimitSubject(
+                        tenant_id=tenant,
+                        auth_method="test_bypass",
+                        claims=bypass_payload,
+                        host=hostname,
+                        default_limit=tc.rate_limit,
+                    ),
+                    metrics,
+                )
                 metrics.record("success")
                 internal_token = await _mint_internal_token(
                     request,
-                    keycloak_payload=_synthetic_keycloak_payload(
-                        user_id="sentinel-test-runner",
-                        email="sentinel@internal.test",
-                        roles=["tester"],
-                        tenant_id=tenant,
-                        auth_method_label="test-bypass",
-                        jti_subject=tenant,
-                    ),
+                    keycloak_payload=bypass_payload,
                     auth_method="api_key",
                 )
                 return create_machine_success_response(
@@ -745,7 +807,14 @@ async def auth(request: Request) -> Response:
         if not _session_identity_matches(session, payload, tc):
             return Response(status_code=403, content="Session identity mismatch")
         rate_headers = await _check_rate_limit(
-            session.tenant_id, tc.rate_limit, metrics
+            RateLimitSubject(
+                tenant_id=session.tenant_id,
+                auth_method="jwt",
+                claims=payload,
+                host=hostname,
+                default_limit=tc.rate_limit,
+            ),
+            metrics,
         )
         metrics.record("success")
         internal_token = await _mint_internal_token(request, keycloak_payload=payload)
@@ -825,8 +894,16 @@ async def _try_refresh_or_redirect(
             refresh_token=new_refresh,
             id_token=token_data.get("id_token"),
         )
+        # The new token's payload, verified above, is the subject's claims.
         rate_headers = await _check_rate_limit(
-            session.tenant_id, tc.rate_limit, metrics
+            RateLimitSubject(
+                tenant_id=session.tenant_id,
+                auth_method="jwt",
+                claims=payload,
+                host=forwarded_host or request.headers.get("host", ""),
+                default_limit=tc.rate_limit,
+            ),
+            metrics,
         )
         metrics.record("expired_refreshed")
         internal_token = await _mint_internal_token(request, keycloak_payload=payload)
