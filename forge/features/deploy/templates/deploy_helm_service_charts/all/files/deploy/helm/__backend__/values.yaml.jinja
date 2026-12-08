@@ -314,6 +314,10 @@ autoscaling:
   minReplicas: 2
   maxReplicas: 10
   targetCPUUtilizationPercentage: 70
+  # autoscaling/v2 metrics (Resource, Pods, External), added after the CPU target
+  metrics: []
+  # autoscaling/v2 behavior: scaleUp/scaleDown stabilization windows and policies
+  behavior: {}
 
 # Peers: {namespace (default: the release's), podLabels, ports}. ingressFrom reaches container.port (or ports),
 # egressTo is allowed beside DNS.
