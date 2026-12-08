@@ -57,9 +57,10 @@ channel, and its own docstring rules out a shared multi-tenant bus.
    - Reconnects can be unbounded, with full-jitter backoff and a cap,
      honouring `retry:`, `Retry-After` and `online`. Going back `online`
      shortens the backoff, never a `retry:` or `Retry-After` floor or a delay
-     given to `reconnect()` (a `bye`'s). While such a floor is pending, going
-     back `online` keeps the jitter the wait drew above it: tabs given one
-     `Retry-After` must not reconnect together the moment it ends. The last
+     given to `reconnect()` (a `bye`'s). Until such a wait is due, its floor
+     and the jitter it drew above it, going back `online` keeps that jitter,
+     after the floor itself has ended too: tabs given one `Retry-After` must
+     not reconnect together the moment it ends. The last
      `retry:` persists across connections and interruptions, as a floor with
      jitter on top.
      Server reconnect delays have a 500 ms floor. `retry:` is capped by the
@@ -67,9 +68,10 @@ channel, and its own docstring rules out a shared multi-tenant bus.
      like any delay given to `reconnect()`, is held to 500 ms–10 min whatever
      the policy's cap, in `createLive` and in the transport. One `bye` can
      reach every tab at once, so under a backoff policy the transport adds the
-     first backoff's draw above that delay: a random part up to the policy's
-     base (1 s by default), never before the delay and at most 10 min plus the
-     base. With a fixed schedule, which draws no jitter anywhere, it waits the
+     first backoff's draw above that delay: a random part up to that backoff's
+     ceiling, `min(baseMs, capMs)` (1 s by default), never before the delay and
+     at most 10 min plus that ceiling. With a fixed schedule, which draws no
+     jitter anywhere, it waits the
      delay exactly.
      The floor is capped before adding jitter, so the spread survives at the
      ceiling: `retry:` waits at most twice the policy cap (60 s by default).
@@ -84,8 +86,9 @@ channel, and its own docstring rules out a shared multi-tenant bus.
      delays saturate at the ceiling. Empty ids reset the reconnect cursor, and
      id-only completed blocks update it too.
    - A visible-tab-only mode closes the stream after a hidden delay and
-     reopens it on return, after the rest of a `retry:`, `Retry-After` or
-     `reconnect()` floor it interrupted and the jitter drawn above it. A fixed
+     reopens it on return, once a `retry:`, `Retry-After` or `reconnect()`
+     wait it interrupted is due: the rest of its floor and of the jitter drawn
+     above it, or of the jitter alone if the floor ended first. A fixed
      schedule draws no jitter; it goes on where it was, and a stream stopped
      after it stays stopped.
    - Headers can come from a function, called on each connect.

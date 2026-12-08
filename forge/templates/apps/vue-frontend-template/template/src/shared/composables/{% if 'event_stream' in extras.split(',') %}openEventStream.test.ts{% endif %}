@@ -626,6 +626,50 @@ describe('openEventStream', () => {
     expect(states.at(-1)).toBe('open')
   })
 
+  it.each([
+    ['Retry-After', 'a tab return'],
+    ['retry:', 'a tab return'],
+    ['reconnect(20000)', 'a tab return'],
+    ['Retry-After', 'online'],
+    ['retry:', 'online'],
+    ['reconnect(20000)', 'online'],
+  ] as const)('keeps the rest of the jitter above a %s floor on %s after the floor, until the wait is due', async (kind, resume) => {
+    const s = stream()
+    fetchMock
+      .mockResolvedValueOnce(kind === 'Retry-After' ? reply(503, { 'Retry-After': '20' }) : s.response)
+      .mockResolvedValueOnce(stream().response)
+    vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    const { states } = open({
+      reconnect: { baseMs: 10_000, capMs: 30_000, onlineJitterMs: 3000 },
+      visibleOnly: { hiddenDelayMs: 1000 },
+    })
+    await settle()
+    if (kind === 'retry:') {
+      s.push('retry: 20000\n\n')
+      s.end()
+      await settle()
+    }
+    if (kind === 'reconnect(20000)') handle!.reconnect(20_000)
+    // The floor is 20 s and the wait drew 0.5 × 10 s above it: it is due at 25 s.
+    if (resume === 'a tab return') {
+      setVisibility('hidden')
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(states.at(-1)).toBe('paused')
+      await vi.advanceTimersByTimeAsync(21_000)
+      setVisibility('visible')
+    } else {
+      await vi.advanceTimersByTimeAsync(22_000)
+      window.dispatchEvent(new Event('online'))
+    }
+    // At 22 s the floor has ended, and 3 s of this tab's jitter are left: neither resume spends them.
+    expect(states.at(-1)).toBe('waiting')
+    await vi.advanceTimersByTimeAsync(2999)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(states.at(-1)).toBe('open')
+  })
+
   it('opened in a hidden tab, waits for it to be visible', async () => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
     fetchMock.mockResolvedValueOnce(stream().response)

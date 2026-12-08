@@ -244,9 +244,10 @@ files: nothing generated imports them, and the project composes them.
   jitter, preserving spread at the ceiling: `retry:` waits at most twice the
   policy cap (60 s by default); `Retry-After` waits at most 10 min plus that cap
   (10 min 30 s by default, up to 20 min). Fixed-schedule added delays are capped
-  at 10 min too. While such a floor is pending, going back `online` or returning
-  to the tab keeps the jitter drawn above it, so tabs given one `Retry-After` do
-  not reconnect together. The idle watchdog also bounds connection setup.
+  at 10 min too. Until such a wait is due, its floor and the jitter drawn above
+  it, going back `online` or returning to the tab keeps that jitter, after the
+  floor itself has ended too, so tabs given one `Retry-After` do not reconnect
+  together. The idle watchdog also bounds connection setup.
   `clampStreamDelay` raises nonzero idle timeouts and `reconnect(0)` to 500 ms;
   zero disables the idle watchdog, and `reconnect()` connects immediately.
   On this transport, `lastEventId` follows id-only blocks and empty `id:` resets.
@@ -256,8 +257,9 @@ files: nothing generated imports them, and the project composes them.
   comment within `heartbeat_s`. Unknown events are ignored; a `hello` whose `v`
   is another version stops the stream whatever its other fields, and the queries
   keep polling. A `bye` waits its `retry_ms`, held to 500 ms–10 min, past the
-  30 s backoff cap, plus a random part up to the backoff base (1 s), so the tabs
-  one `bye` reaches do not reconnect together.
+  30 s backoff cap, plus a random part up to the first backoff's ceiling,
+  `min(baseMs, capMs)` (1 s by default), so the tabs one `bye` reaches do not
+  reconnect together.
 - **The bridge.** A hint re-reads a query whose key starts with the scope, whose
   `liveQuery` declaration lists the topic (and whose ids, if any, meet the hint's),
   while one of its enabled observers polls in a visible tab: through that observer, as its
