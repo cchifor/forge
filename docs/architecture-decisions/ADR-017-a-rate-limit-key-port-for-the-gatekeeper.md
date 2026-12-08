@@ -77,8 +77,10 @@ counts refused requests too.
    - A `RateLimitKey` with a zero or negative limit is refused when it is
      built.
    - The counter store is unchanged: the generated `ResilientRedis`, whose
-     outage falls back to per-process memory, counted by
-     `gatekeeper_redis_fallback_total`.
+     outage falls back to per-process memory. The fallback is now counted:
+     `gatekeeper_redis_fallback_total`, defined but never incremented before,
+     counts each switch to memory, the limiter's included, and
+     `gatekeeper_redis_reconnections_total` each recovery.
 4. **The answer says when to retry.**
    - Every answer carries `RateLimit-Policy: "<name>";q=<limit>;w=60` and
      `RateLimit: "<name>";r=<remaining>;t=<seconds to reset>`

@@ -24,6 +24,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   `identity_refused`, with no tenant label. `gatekeeper_auth_requests_total` gains the status `rate_limit_identity`.
 - **Changed:** `enforce_rate_limit(key, limit, *, name="tenant")` replaces `enforce_rate_limit(tenant_id,
   limit_per_minute)`; positional calls behave as before.
+- **Fixed:** `gatekeeper_redis_fallback_total` and `gatekeeper_redis_reconnections_total` were defined but never
+  incremented, so an outage of the session and rate-limit store showed nothing. `ResilientRedis` now counts each
+  switch to the in-memory store once (a failed connection at startup, or the first failed operation on any path, the
+  rate limiter's pipeline included) and each recovery once. Both stay unlabelled, exported at 0 from the start.
 
 ### Vue: live queries — the `event_stream` transport and a `live_query` extra
 

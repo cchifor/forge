@@ -104,11 +104,19 @@ REDIS_FALLBACK_EVENTS = Counter(
     "gatekeeper_redis_fallback_total",
     "Times the service fell back from Redis to in-memory persistence",
 )
+"""
+Incremented by ``ResilientRedis`` once per switch to the in-memory store: a
+failed connection at startup, or the first failed operation on any path
+(sessions, the rate limiter's pipeline, …). Operations served from memory
+while the fallback lasts are not counted again. No labels: the series is
+exported, at 0, from the start.
+"""
 
 REDIS_RECONNECTIONS = Counter(
     "gatekeeper_redis_reconnections_total",
     "Successful Redis reconnections after a fallback period",
 )
+"""Incremented by ``ResilientRedis``'s reconnect loop once per recovery."""
 
 # ── API-key management ─────────────────────────────────────────────────────
 

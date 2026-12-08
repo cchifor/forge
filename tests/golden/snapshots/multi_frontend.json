@@ -1745,8 +1745,8 @@
       "sha256": "6f7ab7e130a98c5b"
     },
     "deploy/infra/gatekeeper/README.md": {
-      "size": 3243,
-      "sha256": "111929c0882d9ad6"
+      "size": 3471,
+      "sha256": "2135d5ff75e053a1"
     },
     "deploy/infra/gatekeeper/config/default.yaml": {
       "size": 1896,
@@ -1921,8 +1921,8 @@
       "sha256": "a4dd2c7e240c9c3c"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/metrics.py": {
-      "size": 5795,
-      "sha256": "437b9f8a7ae65b42"
+      "size": 6208,
+      "sha256": "7c30a558571fb354"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/oidc.py": {
       "size": 5332,
@@ -1945,8 +1945,8 @@
       "sha256": "3a101af1fea7e572"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/redis.py": {
-      "size": 27298,
-      "sha256": "1e8ce594af1b71a7"
+      "size": 27906,
+      "sha256": "5d4d008e2ed35bff"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/routes.py": {
       "size": 58830,

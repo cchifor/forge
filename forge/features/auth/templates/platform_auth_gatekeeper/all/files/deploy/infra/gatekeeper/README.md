@@ -29,7 +29,9 @@ Every answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining`,
 `Retry-After`, the seconds to the window's end.
 `gatekeeper_rate_limit_decisions_total{key, decision}` counts `admitted`,
 `refused` and `identity_refused` decisions by the key's name, with no tenant
-label.
+label. While Redis cannot be reached, counting falls back to each process's
+memory, so a quota holds per replica; `gatekeeper_redis_fallback_total` counts
+each switch to memory and `gatekeeper_redis_reconnections_total` each recovery.
 
 **The key is a port.** A project chooses the bucket, and optionally its quota,
 by registering a key function from its composition root, at import time

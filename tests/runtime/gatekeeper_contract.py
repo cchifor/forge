@@ -1757,6 +1757,85 @@ def test_an_identity_error_takes_a_valid_name():
         ratelimit.RateLimitIdentityError("x", name="user\nx")
 
 
+# ── The Redis wrapper's fallback and recovery counters ──────────────────────
+
+
+def _sample(name: str) -> float:
+    return REGISTRY.get_sample_value(name) or 0.0
+
+
+async def test_a_redis_failure_on_the_limiters_path_counts_a_fallback_and_its_recovery(
+    runtime, monkeypatch, window
+):
+    """The limiter's pipeline loses Redis: the request is counted in the
+    process's memory, the switch is counted once, and so is the recovery."""
+    import asyncio
+
+    from app.gatekeeper import redis as redis_module
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    r = runtime
+    resilient = redis_module.get_redis()
+    resilient._base_delay = 0.01
+    original = r.redis.pipeline
+
+    def limiter_down(*args, **kwargs):
+        pipe = original(*args, **kwargs)
+        execute = pipe.execute
+
+        async def fail_on_the_limiter(*a, **k):
+            if any(
+                len(command) > 1 and str(command[1]).startswith("ratelimit:")
+                for command, _options in pipe.command_stack
+            ):
+                raise RedisConnectionError("connection reset")
+            return await execute(*a, **k)
+
+        pipe.execute = fail_on_the_limiter
+        return pipe
+
+    async def ping_down(*args, **kwargs):
+        raise RedisConnectionError("connection refused")
+
+    original_ping = r.redis.ping
+    monkeypatch.setattr(r.redis, "pipeline", limiter_down)
+    # Redis stays unreachable for the reconnect loop until the test restores it.
+    monkeypatch.setattr(r.redis, "ping", ping_down)
+    fallbacks = _sample("gatekeeper_redis_fallback_total")
+    reconnections = _sample("gatekeeper_redis_reconnections_total")
+    answer = await r.client.get("/auth", headers=API)
+    assert answer.status_code == 200, answer.text
+    assert answer.headers["x-ratelimit-remaining"] == "599"
+    assert _sample("gatekeeper_redis_fallback_total") == fallbacks + 1
+    assert not resilient.is_connected
+    minute = window.now // 60
+    assert await resilient._memory.get(f"ratelimit:{TENANT}:{minute}") == "1"
+    assert await _rate_limit_keys(r) == {}
+    # Redis answers again: the reconnect loop restores it and counts it.
+    monkeypatch.setattr(r.redis, "pipeline", original)
+    monkeypatch.setattr(r.redis, "ping", original_ping)
+    await asyncio.wait_for(resilient._reconnect_task, timeout=5)
+    assert resilient.is_connected
+    assert _sample("gatekeeper_redis_reconnections_total") == reconnections + 1
+    assert _sample("gatekeeper_redis_fallback_total") == fallbacks + 1
+
+
+async def test_a_failed_connection_at_start_counts_a_fallback(monkeypatch):
+    from app.gatekeeper import redis as redis_module
+
+    class Down:
+        async def ping(self):
+            raise redis_module.redis.ConnectionError("connection refused")
+
+    monkeypatch.setattr(redis_module.redis, "from_url", lambda *a, **k: Down())
+    store = redis_module.ResilientRedis("redis://unused")
+    store._schedule_reconnect = lambda: None
+    fallbacks = _sample("gatekeeper_redis_fallback_total")
+    await store.connect()
+    assert store.backend_name == "memory"
+    assert _sample("gatekeeper_redis_fallback_total") == fallbacks + 1
+
+
 @pytest.mark.parametrize("live", [False, True])
 async def test_resilient_redis_honors_nx_and_xx(live):
     """The session touch (XX) and the own-organization lock (NX) rely on it."""
