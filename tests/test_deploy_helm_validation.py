@@ -1131,6 +1131,12 @@ def test_the_hpa_adds_metrics_and_behavior_only_when_set(user_api: Path) -> None
     )[("HorizontalPodAutoscaler", "user-api")]["spec"]
     assert everything["metrics"] == [_CPU_METRIC, _PODS_METRIC]
     assert everything["behavior"] == _SCALE_DOWN
+    frontend = user_api.parent / "frontend"
+    fe = _render_named(frontend, "frontend", "-f", str(frontend / "ci" / "everything-values.yaml"))[
+        ("HorizontalPodAutoscaler", "frontend")
+    ]["spec"]
+    assert fe["metrics"] == [_CPU_METRIC, _PODS_METRIC]
+    assert fe["behavior"] == _SCALE_DOWN
 
     umbrella = _gen_chart(**dict(_scenarios())["multi_py_node_vue_keycloak"])
     hpas = {
