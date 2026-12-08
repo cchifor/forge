@@ -837,6 +837,7 @@ async def _auth(request: Request) -> Response:
             session=session,
             tc=tc,
             metrics=metrics,
+            hostname=hostname,
         )
 
     except jwt.InvalidTokenError as exc:
@@ -853,6 +854,7 @@ async def _try_refresh_or_redirect(
     session: Any,
     tc: TenantConfig,
     metrics: AuthMetricsRecorder,
+    hostname: str,
 ) -> Response:
     """Attempt a server-side token refresh; fall back to KC redirect on failure.
 
@@ -900,7 +902,7 @@ async def _try_refresh_or_redirect(
                 tenant_id=session.tenant_id,
                 auth_method="jwt",
                 claims=payload,
-                host=forwarded_host or request.headers.get("host", ""),
+                host=hostname,  # the host /auth resolved tc from, as at the other sites
                 default_limit=tc.rate_limit,
             ),
             metrics,

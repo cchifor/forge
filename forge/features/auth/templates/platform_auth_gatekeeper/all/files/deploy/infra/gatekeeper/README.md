@@ -65,7 +65,8 @@ set_rate_limit_key(per_user)
 - `RateLimitSubject` holds what `/auth` verified: `tenant_id`, `auth_method`
   (`jwt`, `api_key` or `test_bypass`), `claims` (the verified token's payload,
   the refreshed token's on the refresh path, or the synthetic payload of an API
-  key or the bypass; read-only), `host` and `default_limit` (the host's
+  key or the bypass; a read-only deep copy, in which nested mappings are
+  read-only and lists are tuples), `host` and `default_limit` (the host's
   `rate_limit`).
 - `RateLimitKey(key, limit=None, name="tenant")`: `limit=None` keeps the
   tenant's quota; a limit must be a positive integer. `name` is the metric label

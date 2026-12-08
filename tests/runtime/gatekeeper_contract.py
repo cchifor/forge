@@ -1553,10 +1553,38 @@ async def test_the_429_keeps_its_headers_through_the_generated_handler(
     assert "authorization" not in refused.headers
 
 
-async def test_an_identity_error_answers_403_and_is_counted(runtime, rate_limit_key):
+def _exercise_refresh(r, monkeypatch, old_token, new_token):
+    original = routes.verify_token
+
+    async def verify(token, *args, **kwargs):
+        if token == old_token:
+            raise jwt.ExpiredSignatureError("exercise refresh")
+        return await original(token, *args, **kwargs)
+
+    async def refresh(*args, **kwargs):
+        return {"access_token": new_token, "refresh_token": "new"}
+
+    monkeypatch.setattr(routes, "verify_token", verify)
+    monkeypatch.setattr(routes, "refresh_tokens", refresh)
+
+
+@pytest.mark.parametrize("path", ["session", "refresh"])
+async def test_an_identity_error_answers_403_and_is_counted(
+    runtime, rate_limit_key, monkeypatch, path
+):
+    """On the refresh path too: its own except clauses must not turn the 403
+    into a redirect."""
     r = runtime
+    if path == "refresh":
+        old_token = await r.login()
+        sid = r.client.cookies["tenant_session_id"]
+        new_token = await r.login(scopes="orders:write")
+        r.client.cookies.set("tenant_session_id", sid)
+        _exercise_refresh(r, monkeypatch, old_token, new_token)
+    seen = []
 
     def refuse(subject):
+        seen.append(subject.claims.get("scope"))
         raise ratelimit.RateLimitIdentityError("no subject", name="user")
 
     rate_limit_key(refuse)
@@ -1571,6 +1599,54 @@ async def test_an_identity_error_answers_403_and_is_counted(runtime, rate_limit_
     assert "authorization" not in answer.headers
     assert _decisions("user", "identity_refused") == before + 1
     assert await _rate_limit_keys(r) == {}
+    # The key function saw the refreshed token on the refresh path.
+    assert seen == (["orders:write"] if path == "refresh" else ["orders:read orders:write"])
+
+
+def _minted_roles(r, answer) -> list[str]:
+    bearer = answer.headers["authorization"].split()[1]
+    decoded = jwt.decode(
+        bearer,
+        jwt.PyJWK(r.ring.public_jwks()["keys"][0]).key,
+        algorithms=["ES256"],
+        issuer=r.cfg.gatekeeper_issuer,
+        audience="forge-services",
+    )
+    return decoded["roles"]
+
+
+@pytest.mark.parametrize("path", ["session", "api_key"])
+async def test_a_key_function_cannot_change_the_minted_token(runtime, rate_limit_key, path):
+    """The call sites mint the internal token from the payload the subject was
+    built from, after the key function returns: its claims are a deep,
+    read-only copy, nested roles included."""
+    r = runtime
+    headers = API
+    if path == "api_key":
+        key = (await r.create()).json()
+        headers = {"X-API-Key": key["api_key"]}
+    attempts = []
+
+    def tamper(subject):
+        roles = subject.claims["realm_access"]["roles"]
+        for change in (
+            lambda: roles.append("injected-by-key-function"),
+            lambda: subject.claims["realm_access"].__setitem__(
+                "roles", ["injected-by-key-function"]
+            ),
+        ):
+            try:
+                change()
+                attempts.append("changed")
+            except (AttributeError, TypeError):
+                attempts.append("refused")
+        return ratelimit.tenant_key(subject)
+
+    rate_limit_key(tamper)
+    answer = await r.client.get("/auth", headers=headers)
+    assert answer.status_code == 200, answer.text
+    assert attempts == ["refused", "refused"]
+    assert "injected-by-key-function" not in _minted_roles(r, answer)
 
 
 async def _limit_zero_after_construction(subject):
@@ -1707,6 +1783,9 @@ async def test_each_call_site_builds_its_subject_from_verified_data(
     assert (session.host, session.default_limit) == ("app.localhost", 600)
     assert (refreshed.auth_method, refreshed.tenant_id) == ("jwt", TENANT)
     assert refreshed.claims["scope"] == "orders:write"
+    # Every call site passes the host /auth resolved its configuration from.
+    assert {s.host for s in subjects} == {"app.localhost"}
+    assert {s.default_limit for s in subjects} == {600}
     assert (api_key.auth_method, api_key.tenant_id) == ("api_key", TENANT)
     assert api_key.claims["sub"] == "api-key:" + key["key_id"]
     assert api_key.claims["scope"] == "orders:read"

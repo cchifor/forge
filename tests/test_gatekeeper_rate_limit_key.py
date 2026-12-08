@@ -275,6 +275,36 @@ def test_the_subject_is_a_read_only_copy(limiter: Any) -> None:
         subject.claims["sub"] = "mallory"
 
 
+def test_nested_claims_are_read_only_and_not_shared(limiter: Any) -> None:
+    """The call sites mint the internal token from the same payload after the
+    key function returns: nothing it does to the claims may reach it."""
+    claims = {
+        "sub": "alice",
+        "realm_access": {"roles": ["user"]},
+        "groups": ["/vendor-a"],
+        "resource_access": {"console": {"roles": ["viewer"]}},
+    }
+    subject = _subject(limiter, claims=claims)
+    with pytest.raises(AttributeError):
+        subject.claims["realm_access"]["roles"].append("admin")
+    with pytest.raises(TypeError):
+        subject.claims["realm_access"]["roles"] = ["admin"]
+    with pytest.raises(TypeError):
+        subject.claims["resource_access"]["console"]["roles"] = ["admin"]
+    with pytest.raises(AttributeError):
+        subject.claims["groups"].append("/vendor-b")
+    assert claims == {
+        "sub": "alice",
+        "realm_access": {"roles": ["user"]},
+        "groups": ["/vendor-a"],
+        "resource_access": {"console": {"roles": ["viewer"]}},
+    }
+    # Nothing is shared: a later change to the payload does not reach the subject.
+    claims["realm_access"]["roles"].append("admin")
+    assert list(subject.claims["realm_access"]["roles"]) == ["user"]
+    assert "user" in subject.claims["realm_access"]["roles"]
+
+
 def _calls(tree: ast.AST, name: str) -> list[ast.Call]:
     return [
         node
@@ -296,6 +326,8 @@ def test_every_call_site_passes_a_subject_of_verified_data() -> None:
         assert set(fields) == {"tenant_id", "auth_method", "claims", "host", "default_limit"}
         methods.append(ast.literal_eval(fields["auth_method"]))
         assert ast.unparse(fields["default_limit"]) == "tc.rate_limit"
+        # The host /auth resolved its configuration from, the refresh path's too.
+        assert ast.unparse(fields["host"]) == "hostname"
     assert sorted(methods) == ["api_key", "jwt", "jwt", "test_bypass"]
     # No call site enforces a limit of its own.
     assert len(_calls(tree, "enforce_rate_limit")) == 1

@@ -573,8 +573,8 @@
       "sha256": "6f7ab7e130a98c5b"
     },
     "deploy/infra/gatekeeper/README.md": {
-      "size": 3471,
-      "sha256": "2135d5ff75e053a1"
+      "size": 3546,
+      "sha256": "6011db6aed998d4d"
     },
     "deploy/infra/gatekeeper/config/default.yaml": {
       "size": 1896,
@@ -765,8 +765,8 @@
       "sha256": "8e269461e528fde0"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/ratelimit.py": {
-      "size": 9945,
-      "sha256": "f9f1f82e3aef0bca"
+      "size": 11483,
+      "sha256": "4f9901202f228d2c"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/realm_invariants.py": {
       "size": 9688,
@@ -777,8 +777,8 @@
       "sha256": "5d4d008e2ed35bff"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/routes.py": {
-      "size": 58830,
-      "sha256": "8ff30c9558f9a967"
+      "size": 58897,
+      "sha256": "e10d6964def56f8a"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/routes_jwks.py": {
       "size": 1839,

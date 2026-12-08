@@ -18,19 +18,34 @@ bucket (:class:`RateLimitKey`). The default, :func:`tenant_key`, is the
 verified tenant with the tenant's quota (``tenant_tier:<tenant>``, else the
 host's ``rate_limit``). A project registers its own function from its
 composition root with :func:`set_rate_limit_key`, at import time, like
-:func:`app.gatekeeper.redis.set_redis`::
+:func:`app.gatekeeper.redis.set_redis` (the gatekeeper's README has the same
+example)::
 
-    from app.gatekeeper.ratelimit import RateLimitKey, set_rate_limit_key, tenant_key
+    from hashlib import sha256
+
+    from app.gatekeeper.ratelimit import (
+        RateLimitIdentityError,
+        RateLimitKey,
+        set_rate_limit_key,
+        tenant_key,
+    )
 
     def per_user(subject):
-        if subject.auth_method != "jwt":
+        if subject.auth_method != "jwt":  # API keys, the bypass: the tenant's bucket
             return tenant_key(subject)
-        return RateLimitKey(f"user:{subject.claims['sub']}", limit=300, name="user")
+        issuer, user = subject.claims.get("iss"), subject.claims.get("sub")
+        if not isinstance(issuer, str) or not issuer or not isinstance(user, str) or not user:
+            raise RateLimitIdentityError("no issuer or subject", name="user")  # 403
+        # A subject is unique per issuer; hash the pair, so no identifier
+        # reaches a Redis key or the refusal's log line.
+        digest = sha256(f"{issuer}\\n{user}".encode()).hexdigest()
+        return RateLimitKey(f"user:{digest}", limit=300, name="user")
 
     set_rate_limit_key(per_user)
 
 A key function that raises :class:`RateLimitIdentityError` refuses the
-request (403); any other failure is an error (500), never an admission.
+request (403); any other failure is an error (500), never an admission. Its
+:class:`RateLimitSubject` holds a read-only deep copy of the claims.
 
 Every answer carries ``X-RateLimit-*`` and the structured ``RateLimit-Policy``
 and ``RateLimit`` headers (draft-ietf-httpapi-ratelimit-headers); a 429 also
@@ -39,6 +54,7 @@ carries ``Retry-After``, the seconds to the window's end.
 
 from __future__ import annotations
 
+import copy
 import inspect
 import logging
 import re
@@ -60,6 +76,21 @@ WINDOW_SECONDS = 60
 # A key's name is a metric label value and a quoted item of the structured
 # headers: a short token, so it can neither break a header nor fan out a series.
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+def _frozen(value: Any) -> Any:
+    """A read-only deep copy of a claim value: mappings become read-only
+    mappings, lists and tuples tuples, sets frozensets; anything else that is
+    not an immutable scalar is deep-copied."""
+    if value is None or isinstance(value, (str, bytes, int, float)):
+        return value
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _frozen(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_frozen(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_frozen(item) for item in value)
+    return copy.deepcopy(value)
 
 
 def _check_name(name: object) -> str:
@@ -85,7 +116,9 @@ class RateLimitSubject:
     claims:
         The verified Keycloak payload (``jwt``; on the refresh path, the new
         token's), or the synthetic payload the check builds for the other
-        methods. A read-only copy.
+        methods. A read-only deep copy: nested mappings are read-only too and
+        lists are tuples, so nothing a key function does reaches the payload
+        the internal token is minted from.
     host:
         The forwarded host the request was made on.
     default_limit:
@@ -99,7 +132,7 @@ class RateLimitSubject:
     default_limit: int
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "claims", MappingProxyType(dict(self.claims)))
+        object.__setattr__(self, "claims", _frozen(dict(self.claims)))
 
 
 @dataclass(frozen=True)
