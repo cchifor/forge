@@ -5,6 +5,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased] — targeting 1.2.0
 
+### Gatekeeper: a rate-limit key port, and the 429's headers
+
+- `/auth`'s limiter takes its key, and optionally its limit, from a function the project registers from its
+  composition root (`app.gatekeeper.ratelimit.set_rate_limit_key`): a `RateLimitSubject` (the verified tenant, the
+  auth method, the verified claims, the host, the host's limit) in, a `RateLimitKey(key, limit=None, name="tenant")`
+  out, counted under `ratelimit:<key>:<window>`. The subject's claims are a read-only deep copy (nested mappings
+  read-only, lists as tuples), so a key function cannot change the payload the internal token is minted from. A key
+  function may be async. `RateLimitIdentityError` answers 403
+  `{"code": "rate_limit_identity"}`; any other failure is a 500, never an admission; a zero or negative limit is
+  refused when the key is built. `set_rate_limit_key(None)` restores the default, `tenant_key`
+  ([ADR-017](docs/architecture-decisions/ADR-017-a-rate-limit-key-port-for-the-gatekeeper.md)).
+- The default is unchanged: the verified tenant's bucket, its `tenant_tier` or the host's `rate_limit`, the same Redis
+  commands, decision, `X-RateLimit-*` headers, 429 body and log lines.
+- Every `/auth` answer adds `RateLimit-Policy: "<name>";q=<limit>;w=60` and
+  `RateLimit: "<name>";r=<remaining>;t=<seconds to reset>`; a 429 adds `Retry-After`. The generated HTTP exception
+  handler now passes an exception's headers to the client, so the 429 keeps them (and `X-RateLimit-*`, which it
+  dropped), as does any other `HTTPException` with headers, such as a 405's `Allow`.
+- New counter `gatekeeper_rate_limit_decisions_total{key, decision}`: the key's name and `admitted`, `refused` or
+  `identity_refused`, with no tenant label. `gatekeeper_auth_requests_total` gains the status `rate_limit_identity`.
+- **Changed:** `enforce_rate_limit(key, limit, *, name="tenant")` replaces `enforce_rate_limit(tenant_id,
+  limit_per_minute)`; positional calls behave as before.
+- **Fixed:** `gatekeeper_redis_fallback_total` and `gatekeeper_redis_reconnections_total` were defined but never
+  incremented, so an outage of the session and rate-limit store showed nothing. `ResilientRedis` now counts each
+  switch to the in-memory store once (a failed connection at startup, or the first failed operation on any path, the
+  rate limiter's pipeline included) and each recovery once. Both stay unlabelled, exported at 0 from the start.
+
 ### Vue: live queries — the `event_stream` transport and a `live_query` extra
 
 - `event_stream` gains forge's own transport, `openEventStream` (`src/shared/composables/openEventStream.ts`, with

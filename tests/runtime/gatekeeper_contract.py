@@ -12,7 +12,7 @@ from uuid import UUID
 import httpx
 import jwt
 import pytest
-from app.gatekeeper import apikeys, config, jwks, routes, tenant_config
+from app.gatekeeper import apikeys, config, jwks, ratelimit, routes, tenant_config
 from app.gatekeeper.delegation_grant import DelegationGrantStore
 from app.gatekeeper.http_client import set_http_client
 from app.gatekeeper.internal_token import mint_internal_token
@@ -30,6 +30,7 @@ from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from platform_auth import AuthGuard, JWKSCache, S2SClient, require_scope
 from platform_auth.exceptions import AuthError
+from prometheus_client import REGISTRY
 
 TENANT = "00000000-0000-0000-0000-000000000001"
 OTHER = "00000000-0000-0000-0000-000000000002"
@@ -1361,9 +1362,9 @@ async def test_rate_limit_follows_the_sessions_tenant_not_the_host(runtime, monk
     seen = []
     original = routes.enforce_rate_limit
 
-    async def record(tenant, quota):
-        seen.append(tenant)
-        return await original(tenant, quota)
+    async def record(key, quota, **kwargs):
+        seen.append(key)
+        return await original(key, quota, **kwargs)
 
     monkeypatch.setattr(routes, "enforce_rate_limit", record)
     for host in ("app.localhost", "other.localhost"):
@@ -1378,6 +1379,540 @@ async def test_rate_limit_follows_the_sessions_tenant_not_the_host(runtime, monk
         "/auth", headers={"Host": "other.localhost", "X-Forwarded-Uri": "/api/x"}
     )
     assert limited.status_code == 429
+
+
+# ── The rate-limit key port (ADR-017) ───────────────────────────────────────
+
+API = {"X-Forwarded-Uri": "/api/x"}
+
+
+@pytest.fixture
+def rate_limit_key():
+    """Register a key function for one test; the default comes back after it."""
+    yield ratelimit.set_rate_limit_key
+    ratelimit.set_rate_limit_key(None)
+
+
+@pytest.fixture
+def window(monkeypatch):
+    """Freeze the limiter's clock (only the limiter's) inside one window."""
+    clock = SimpleNamespace(now=(int(time.time()) // 60 + 10) * 60 + 30)
+    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(time=lambda: clock.now))
+    return clock
+
+
+def _decisions(key: str, decision: str) -> float:
+    value = REGISTRY.get_sample_value(
+        "gatekeeper_rate_limit_decisions_total", {"key": key, "decision": decision}
+    )
+    return value or 0.0
+
+
+async def _rate_limit_keys(r) -> dict[str, str]:
+    return {k: await r.redis.get(k) async for k in r.redis.scan_iter("ratelimit:*")}
+
+
+def _per_user(limit: int):
+    def key(subject):
+        return ratelimit.RateLimitKey(f"user:{subject.claims['sub']}", limit=limit, name="user")
+
+    return key
+
+
+def _generated_handlers(r) -> httpx.AsyncClient:
+    """The generated exception handlers on the contract's app, as ``create_app``
+    registers them, and a client that receives a 500 instead of the exception."""
+    from app.main import _configure_exceptions
+
+    assert r.app.middleware_stack is None, "handlers must be added before the first request"
+    _configure_exceptions(r.app)
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=r.app, raise_app_exceptions=False),
+        base_url="http://app.localhost",
+    )
+    client.cookies = r.client.cookies
+    return client
+
+
+async def test_the_default_key_is_the_tenants_bucket_as_before(runtime, monkeypatch, window):
+    """No key registered: the same Redis key, count sequence, quota and boundary as before."""
+    r = runtime
+    assert ratelimit.get_rate_limit_key() is ratelimit.tenant_key
+    quotas, enforced = [], []
+    original_quota, original_enforce = routes.get_tenant_quota, routes.enforce_rate_limit
+
+    async def quota(tenant, default):
+        quotas.append((tenant, default))
+        return await original_quota(tenant, default)
+
+    async def enforce(key, limit, **kwargs):
+        enforced.append((key, limit, kwargs))
+        return await original_enforce(key, limit, **kwargs)
+
+    monkeypatch.setattr(routes, "get_tenant_quota", quota)
+    monkeypatch.setattr(routes, "enforce_rate_limit", enforce)
+    await r.redis.set(f"tenant_tier:{TENANT}", "3")
+    before = (_decisions("tenant", "admitted"), _decisions("tenant", "refused"))
+    answers = [await r.client.get("/auth", headers=API) for _ in range(4)]
+    assert [a.status_code for a in answers] == [200, 200, 200, 429]
+    assert [a.headers["x-ratelimit-remaining"] for a in answers] == ["2", "1", "0", "0"]
+    assert {a.headers["x-ratelimit-limit"] for a in answers} == {"3"}
+    reset = (window.now // 60 + 1) * 60
+    assert {a.headers["x-ratelimit-reset"] for a in answers} == {str(reset)}
+    assert {a.headers["ratelimit-policy"] for a in answers} == {'"tenant";q=3;w=60'}
+    assert answers[0].headers["ratelimit"] == '"tenant";r=2;t=30'
+    assert "retry-after" not in answers[2].headers
+    # One counter, the tenant's, counted once per request, refused one included.
+    assert await _rate_limit_keys(r) == {f"ratelimit:{TENANT}:{window.now // 60}": "4"}
+    assert 0 < await r.redis.ttl(f"ratelimit:{TENANT}:{window.now // 60}") <= 120
+    assert quotas == [(TENANT, 600)] * 4
+    assert enforced == [(TENANT, 3, {"name": "tenant"})] * 4
+    assert (_decisions("tenant", "admitted"), _decisions("tenant", "refused")) == (
+        before[0] + 3,
+        before[1] + 1,
+    )
+
+
+async def test_a_registered_key_isolates_two_principals_of_one_tenant(
+    runtime, rate_limit_key, window
+):
+    r = runtime
+    rate_limit_key(_per_user(limit=2))
+    # A registered limit replaces the tenant's quota (no tenant_tier lookup).
+    await r.redis.set(f"tenant_tier:{TENANT}", "1")
+    await r.login(subject="alice")
+    alice = [(await r.client.get("/auth", headers=API)).status_code for _ in range(3)]
+    await r.login(subject="bob")
+    bob = [(await r.client.get("/auth", headers=API)).status_code for _ in range(2)]
+    assert alice == [200, 200, 429]
+    assert bob == [200, 200]
+    minute = window.now // 60
+    assert await _rate_limit_keys(r) == {
+        f"ratelimit:user:alice:{minute}": "3",
+        f"ratelimit:user:bob:{minute}": "2",
+    }
+
+
+async def test_a_refused_request_charges_only_its_own_key(runtime, rate_limit_key, window):
+    r = runtime
+    rate_limit_key(_per_user(limit=5))
+    minute = window.now // 60
+    tenant_counter = f"ratelimit:{TENANT}:{minute}"
+    await r.redis.set(tenant_counter, "7")
+    await r.login(subject="bob")
+    bob_cookie = r.client.cookies["tenant_session_id"]
+    assert [(await r.client.get("/auth", headers=API)).status_code for _ in range(2)] == [200, 200]
+    await r.login(subject="alice")
+    refused_before = _decisions("user", "refused")
+    statuses = [(await r.client.get("/auth", headers=API)).status_code for _ in range(1_005)]
+    assert statuses == [200] * 5 + [429] * 1_000
+    assert _decisions("user", "refused") == refused_before + 1_000
+    assert await _rate_limit_keys(r) == {
+        tenant_counter: "7",
+        f"ratelimit:user:bob:{minute}": "2",
+        f"ratelimit:user:alice:{minute}": "1005",
+    }
+    r.client.cookies.set("tenant_session_id", bob_cookie)
+    after = await r.client.get("/auth", headers=API)
+    assert after.status_code == 200 and after.headers["x-ratelimit-remaining"] == "2"
+
+
+@pytest.mark.parametrize("registered", [False, True])
+async def test_the_429_keeps_its_headers_through_the_generated_handler(
+    runtime, rate_limit_key, window, registered
+):
+    r = runtime
+    window.now = (window.now // 60) * 60 + 45
+    if registered:
+        rate_limit_key(_per_user(limit=1))
+        name = "user"
+    else:
+        await r.redis.set(f"tenant_tier:{TENANT}", "1")
+        name = "tenant"
+    client = _generated_handlers(r)
+    try:
+        admitted = await client.get("/auth", headers=API)
+        refused = await client.get("/auth", headers=API)
+    finally:
+        await client.aclose()
+    assert admitted.status_code == 200
+    assert "retry-after" not in admitted.headers
+    assert refused.status_code == 429
+    reset = (window.now // 60 + 1) * 60
+    assert refused.headers["retry-after"] == "15"
+    assert refused.headers["ratelimit-policy"] == f'"{name}";q=1;w=60'
+    assert refused.headers["ratelimit"] == f'"{name}";r=0;t=15'
+    assert refused.headers["x-ratelimit-limit"] == "1"
+    assert refused.headers["x-ratelimit-remaining"] == "0"
+    assert refused.headers["x-ratelimit-reset"] == str(reset)
+    assert refused.json() == {
+        "message": f"Too Many Requests. {name.capitalize()} quota exceeded.",
+        "type": "HTTPException",
+        "detail": {"code": 429},
+    }
+    assert "authorization" not in refused.headers
+
+
+def _exercise_refresh(r, monkeypatch, old_token, new_token):
+    original = routes.verify_token
+
+    async def verify(token, *args, **kwargs):
+        if token == old_token:
+            raise jwt.ExpiredSignatureError("exercise refresh")
+        return await original(token, *args, **kwargs)
+
+    async def refresh(*args, **kwargs):
+        return {"access_token": new_token, "refresh_token": "new"}
+
+    monkeypatch.setattr(routes, "verify_token", verify)
+    monkeypatch.setattr(routes, "refresh_tokens", refresh)
+
+
+@pytest.mark.parametrize("path", ["session", "refresh"])
+async def test_an_identity_error_answers_403_and_is_counted(
+    runtime, rate_limit_key, monkeypatch, path
+):
+    """On the refresh path too: its own except clauses must not turn the 403
+    into a redirect."""
+    r = runtime
+    if path == "refresh":
+        old_token = await r.login()
+        sid = r.client.cookies["tenant_session_id"]
+        new_token = await r.login(scopes="orders:write")
+        r.client.cookies.set("tenant_session_id", sid)
+        _exercise_refresh(r, monkeypatch, old_token, new_token)
+    seen = []
+
+    def refuse(subject):
+        seen.append(subject.claims.get("scope"))
+        raise ratelimit.RateLimitIdentityError("no subject", name="user")
+
+    rate_limit_key(refuse)
+    before = _decisions("user", "identity_refused")
+    client = _generated_handlers(r)
+    try:
+        answer = await client.get("/auth", headers=API)
+    finally:
+        await client.aclose()
+    assert answer.status_code == 403
+    assert answer.json() == {"code": "rate_limit_identity"}
+    assert "authorization" not in answer.headers
+    assert _decisions("user", "identity_refused") == before + 1
+    assert await _rate_limit_keys(r) == {}
+    # The key function saw the refreshed token on the refresh path.
+    assert seen == (["orders:write"] if path == "refresh" else ["orders:read orders:write"])
+
+
+def _minted_roles(r, answer) -> list[str]:
+    bearer = answer.headers["authorization"].split()[1]
+    decoded = jwt.decode(
+        bearer,
+        jwt.PyJWK(r.ring.public_jwks()["keys"][0]).key,
+        algorithms=["ES256"],
+        issuer=r.cfg.gatekeeper_issuer,
+        audience="forge-services",
+    )
+    return decoded["roles"]
+
+
+@pytest.mark.parametrize("path", ["session", "api_key"])
+async def test_a_key_function_cannot_change_the_minted_token(runtime, rate_limit_key, path):
+    """The call sites mint the internal token from the payload the subject was
+    built from, after the key function returns: its claims are a deep,
+    read-only copy, nested roles included."""
+    r = runtime
+    headers = API
+    if path == "api_key":
+        key = (await r.create()).json()
+        headers = {"X-API-Key": key["api_key"]}
+    attempts = []
+
+    def tamper(subject):
+        roles = subject.claims["realm_access"]["roles"]
+        for change in (
+            lambda: roles.append("injected-by-key-function"),
+            lambda: subject.claims["realm_access"].__setitem__(
+                "roles", ["injected-by-key-function"]
+            ),
+        ):
+            try:
+                change()
+                attempts.append("changed")
+            except (AttributeError, TypeError):
+                attempts.append("refused")
+        return ratelimit.tenant_key(subject)
+
+    rate_limit_key(tamper)
+    answer = await r.client.get("/auth", headers=headers)
+    assert answer.status_code == 200, answer.text
+    assert attempts == ["refused", "refused"]
+    assert "injected-by-key-function" not in _minted_roles(r, answer)
+
+
+async def _limit_zero_after_construction(subject):
+    key = ratelimit.RateLimitKey("user:x", limit=1, name="user")
+    object.__setattr__(key, "limit", 0)
+    return key
+
+
+def _raises(exc):
+    def key(subject):
+        raise exc
+
+    return key
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        _raises(ValueError("boom")),
+        _raises(KeyError("sub")),  # the refresh path catches KeyError for its own steps
+        _raises(jwt.InvalidTokenError("not the token's")),
+        lambda subject: None,
+        lambda subject: "user:x",
+        lambda subject: ratelimit.RateLimitKey("user:x", limit=0),
+        _limit_zero_after_construction,
+    ],
+)
+@pytest.mark.parametrize("path", ["session", "refresh"])
+async def test_a_failing_key_function_is_an_error_not_an_admission(
+    runtime, rate_limit_key, monkeypatch, function, path
+):
+    r = runtime
+    if path == "refresh":
+        old_token = await r.login()
+        sid = r.client.cookies["tenant_session_id"]
+        new_token = await r.login(scopes="orders:write")
+        r.client.cookies.set("tenant_session_id", sid)
+        original = routes.verify_token
+
+        async def verify(token, *args, **kwargs):
+            if token == old_token:
+                raise jwt.ExpiredSignatureError("exercise refresh")
+            return await original(token, *args, **kwargs)
+
+        async def refresh(*args, **kwargs):
+            return {"access_token": new_token, "refresh_token": "new"}
+
+        monkeypatch.setattr(routes, "verify_token", verify)
+        monkeypatch.setattr(routes, "refresh_tokens", refresh)
+    rate_limit_key(function)
+    client = _generated_handlers(r)
+    try:
+        answer = await client.get("/auth", headers=API)
+    finally:
+        await client.aclose()
+    assert answer.status_code == 500
+    assert "authorization" not in answer.headers
+    assert await _rate_limit_keys(r) == {}
+
+
+async def test_sync_and_async_key_functions_and_restoring_the_default(
+    runtime, rate_limit_key, window
+):
+    r = runtime
+    minute = window.now // 60
+
+    async def per_user_async(subject):
+        return ratelimit.RateLimitKey(f"async:{subject.claims['sub']}", name="user")
+
+    rate_limit_key(_per_user(limit=10))
+    assert (await r.client.get("/auth", headers=API)).status_code == 200
+    rate_limit_key(per_user_async)
+    answer = await r.client.get("/auth", headers=API)
+    # limit=None keeps the tenant's quota.
+    assert answer.status_code == 200 and answer.headers["x-ratelimit-limit"] == "600"
+    rate_limit_key(None)
+    assert ratelimit.get_rate_limit_key() is ratelimit.tenant_key
+    assert (await r.client.get("/auth", headers=API)).status_code == 200
+    assert await _rate_limit_keys(r) == {
+        f"ratelimit:user:admin:{minute}": "1",
+        f"ratelimit:async:admin:{minute}": "1",
+        f"ratelimit:{TENANT}:{minute}": "1",
+    }
+    with pytest.raises(TypeError):
+        rate_limit_key("not callable")
+
+
+async def test_each_call_site_builds_its_subject_from_verified_data(
+    runtime, rate_limit_key, monkeypatch
+):
+    r = runtime
+    subjects = []
+
+    def record(subject):
+        subjects.append(subject)
+        return ratelimit.tenant_key(subject)
+
+    rate_limit_key(record)
+    # An API key: its record's tenant and the synthetic payload the check builds.
+    key = (await r.create()).json()
+    assert (await r.client.get("/auth", headers={"X-API-Key": key["api_key"]})).status_code == 200
+    # The test bypass: the bypass's tenant.
+    monkeypatch.setattr(r.cfg, "test_bypass_enabled", True)
+    monkeypatch.setattr(r.cfg, "test_bypass_token", "contract-bypass-token")
+    monkeypatch.setattr(r.cfg, "test_bypass_tenant_ids", "app")
+    bypass = await r.client.get("/auth", headers={"X-Test-Token": "contract-bypass-token"})
+    assert bypass.status_code == 200
+    monkeypatch.setattr(r.cfg, "test_bypass_enabled", False)
+    # A browser session: the verified token's payload.
+    await r.login(subject="alice", scopes="orders:read")
+    assert (await r.client.get("/auth", headers=API)).status_code == 200
+    # The refresh path: the new token's payload, not the expired one's.
+    old_token = await r.login(subject="alice", scopes="orders:read")
+    sid = r.client.cookies["tenant_session_id"]
+    new_token = await r.login(subject="alice", scopes="orders:write")
+    r.client.cookies.set("tenant_session_id", sid)
+    original = routes.verify_token
+
+    async def verify(token, *args, **kwargs):
+        if token == old_token:
+            raise jwt.ExpiredSignatureError("exercise refresh")
+        return await original(token, *args, **kwargs)
+
+    async def refresh(*args, **kwargs):
+        return {"access_token": new_token, "refresh_token": "new"}
+
+    monkeypatch.setattr(routes, "verify_token", verify)
+    monkeypatch.setattr(routes, "refresh_tokens", refresh)
+    assert (await r.client.get("/auth", headers=API)).status_code == 200
+    api_key, test_bypass, session, refreshed = subjects
+    assert (session.auth_method, session.tenant_id) == ("jwt", TENANT)
+    assert (session.claims["iss"], session.claims["sub"]) == (ISSUER, "alice")
+    assert session.claims["scope"] == "orders:read"
+    assert (session.host, session.default_limit) == ("app.localhost", 600)
+    assert (refreshed.auth_method, refreshed.tenant_id) == ("jwt", TENANT)
+    assert refreshed.claims["scope"] == "orders:write"
+    # Every call site passes the host /auth resolved its configuration from.
+    assert {s.host for s in subjects} == {"app.localhost"}
+    assert {s.default_limit for s in subjects} == {600}
+    assert (api_key.auth_method, api_key.tenant_id) == ("api_key", TENANT)
+    assert api_key.claims["sub"] == "api-key:" + key["key_id"]
+    assert api_key.claims["scope"] == "orders:read"
+    assert (test_bypass.auth_method, test_bypass.tenant_id) == ("test_bypass", "app")
+    assert test_bypass.claims["sub"] == "sentinel-test-runner"
+    with pytest.raises(TypeError):
+        session.claims["sub"] = "mallory"
+
+
+async def test_a_fixed_window_admits_up_to_twice_the_limit_across_its_boundary(
+    runtime, rate_limit_key, window
+):
+    """Documents the fixed window: the last second of one window and the first
+    second of the next each admit the whole quota."""
+    r = runtime
+    rate_limit_key(_per_user(limit=3))
+    window.now = (window.now // 60) * 60 + 59
+    first = [(await r.client.get("/auth", headers=API)).status_code for _ in range(4)]
+    window.now += 1
+    second = [(await r.client.get("/auth", headers=API)).status_code for _ in range(4)]
+    assert first == second == [200, 200, 200, 429]
+    assert (first + second).count(200) == 2 * 3
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"key": ""},
+        {"key": None},
+        {"limit": 0},
+        {"limit": -1},
+        {"limit": True},
+        {"limit": "600"},
+        {"name": ""},
+        {"name": "two words"},
+        {"name": 'quo"te'},
+        {"name": "x" * 65},
+    ],
+)
+def test_an_invalid_rate_limit_key_is_refused_when_built(fields):
+    with pytest.raises(ValueError):
+        ratelimit.RateLimitKey(**{"key": "user:x", **fields})
+
+
+def test_an_identity_error_takes_a_valid_name():
+    assert ratelimit.RateLimitIdentityError("x").name == "unknown"
+    with pytest.raises(ValueError):
+        ratelimit.RateLimitIdentityError("x", name="user\nx")
+
+
+# ── The Redis wrapper's fallback and recovery counters ──────────────────────
+
+
+def _sample(name: str) -> float:
+    return REGISTRY.get_sample_value(name) or 0.0
+
+
+async def test_a_redis_failure_on_the_limiters_path_counts_a_fallback_and_its_recovery(
+    runtime, monkeypatch, window
+):
+    """The limiter's pipeline loses Redis: the request is counted in the
+    process's memory, the switch is counted once, and so is the recovery."""
+    import asyncio
+
+    from app.gatekeeper import redis as redis_module
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    r = runtime
+    resilient = redis_module.get_redis()
+    resilient._base_delay = 0.01
+    original = r.redis.pipeline
+
+    def limiter_down(*args, **kwargs):
+        pipe = original(*args, **kwargs)
+        execute = pipe.execute
+
+        async def fail_on_the_limiter(*a, **k):
+            if any(
+                len(command) > 1 and str(command[1]).startswith("ratelimit:")
+                for command, _options in pipe.command_stack
+            ):
+                raise RedisConnectionError("connection reset")
+            return await execute(*a, **k)
+
+        pipe.execute = fail_on_the_limiter
+        return pipe
+
+    async def ping_down(*args, **kwargs):
+        raise RedisConnectionError("connection refused")
+
+    original_ping = r.redis.ping
+    monkeypatch.setattr(r.redis, "pipeline", limiter_down)
+    # Redis stays unreachable for the reconnect loop until the test restores it.
+    monkeypatch.setattr(r.redis, "ping", ping_down)
+    fallbacks = _sample("gatekeeper_redis_fallback_total")
+    reconnections = _sample("gatekeeper_redis_reconnections_total")
+    answer = await r.client.get("/auth", headers=API)
+    assert answer.status_code == 200, answer.text
+    assert answer.headers["x-ratelimit-remaining"] == "599"
+    assert _sample("gatekeeper_redis_fallback_total") == fallbacks + 1
+    assert not resilient.is_connected
+    minute = window.now // 60
+    assert await resilient._memory.get(f"ratelimit:{TENANT}:{minute}") == "1"
+    assert await _rate_limit_keys(r) == {}
+    # Redis answers again: the reconnect loop restores it and counts it.
+    monkeypatch.setattr(r.redis, "pipeline", original)
+    monkeypatch.setattr(r.redis, "ping", original_ping)
+    await asyncio.wait_for(resilient._reconnect_task, timeout=5)
+    assert resilient.is_connected
+    assert _sample("gatekeeper_redis_reconnections_total") == reconnections + 1
+    assert _sample("gatekeeper_redis_fallback_total") == fallbacks + 1
+
+
+async def test_a_failed_connection_at_start_counts_a_fallback(monkeypatch):
+    from app.gatekeeper import redis as redis_module
+
+    class Down:
+        async def ping(self):
+            raise redis_module.redis.ConnectionError("connection refused")
+
+    monkeypatch.setattr(redis_module.redis, "from_url", lambda *a, **k: Down())
+    store = redis_module.ResilientRedis("redis://unused")
+    store._schedule_reconnect = lambda: None
+    fallbacks = _sample("gatekeeper_redis_fallback_total")
+    await store.connect()
+    assert store.backend_name == "memory"
+    assert _sample("gatekeeper_redis_fallback_total") == fallbacks + 1
 
 
 @pytest.mark.parametrize("live", [False, True])

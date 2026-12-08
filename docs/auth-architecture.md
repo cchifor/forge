@@ -449,7 +449,7 @@ the gatekeeper resolves from Redis with a 60s in-process cache).
 | `SERVICE_REGISTRY_PATH` | `/run/secrets/gatekeeper-service-registry/service_registry.yaml` | argon2id-hashed S2S credentials |
 | `SVC_AUTH_BACKEND` | `preshared` | `k8s` (projected SA tokens) and `mtls` are follow-ups |
 | `TENANT_ID_CLAIM` | `https://forge/tenant_id` | JWT claim name for the tenant UUID |
-| `DEFAULT_RATE_LIMIT` | `600` | requests/minute per tenant — distinct from session-extension rate limit (4/min/session) |
+| `DEFAULT_RATE_LIMIT` | `600` | requests/minute per tenant — distinct from session-extension rate limit (4/min/session); a project can key `/auth`'s limit otherwise ([ADR-017](architecture-decisions/ADR-017-a-rate-limit-key-port-for-the-gatekeeper.md)) |
 
 ## Compliance notes
 

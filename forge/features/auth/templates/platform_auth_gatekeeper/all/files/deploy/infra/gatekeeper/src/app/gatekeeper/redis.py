@@ -7,6 +7,11 @@ operations transparently fall back to an in-memory store.  A background
 ``asyncio`` task retries the Redis connection with **exponential backoff**.
 Once Redis recovers, subsequent operations use the live connection again.
 
+Each switch to the in-memory store increments
+``gatekeeper_redis_fallback_total`` (a failed connection at startup, or the
+first failed operation on any path, the rate limiter's pipeline included);
+each recovery increments ``gatekeeper_redis_reconnections_total``.
+
 Public API
 ----------
 :func:`init_redis`  — call once at startup (ASGI lifespan).
@@ -27,6 +32,7 @@ from typing import Any
 import redis.asyncio as redis
 
 from app.gatekeeper.config import get_settings
+from app.gatekeeper.metrics import REDIS_FALLBACK_EVENTS, REDIS_RECONNECTIONS
 from app.middleware.log_redaction import redact_url
 
 logger = logging.getLogger(__name__)
@@ -472,6 +478,7 @@ class ResilientRedis:
                 "Cannot connect to Redis (%s). Using in-memory fallback.", exc
             )
             self._using_redis = False
+            REDIS_FALLBACK_EVENTS.inc()
             self._schedule_reconnect()
 
     async def close(self) -> None:
@@ -521,6 +528,7 @@ class ResilientRedis:
                 await self._redis_client.ping()  # type: ignore[misc]  # ty:ignore[invalid-await]
                 self._using_redis = True
                 self._attempt = 0
+                REDIS_RECONNECTIONS.inc()
                 logger.info("Redis reconnected successfully.")
                 return
             except _RECONNECT_ERRORS as exc:
@@ -530,13 +538,18 @@ class ResilientRedis:
                 )
 
     def _on_redis_failure(self, exc: Exception) -> None:
-        """Switch to in-memory and trigger reconnection."""
+        """Switch to in-memory and trigger reconnection.
+
+        Every proxied operation and both pipeline steps come here, so a
+        switch is counted once, whichever path failed first.
+        """
         if self._using_redis:
             logger.warning(
                 "Redis operation failed (%s). Switching to in-memory fallback.",
                 exc,
             )
             self._using_redis = False
+            REDIS_FALLBACK_EVENTS.inc()
             self._schedule_reconnect()
 
     # -- Proxied Redis operations -----------------------------------------

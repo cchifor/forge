@@ -39,6 +39,8 @@ def http_exception_handler(request: Request, exc: Exception) -> JSONResponse:
                 message="Internal Server Error", type="HTTPException"
             ).model_dump(),
         )
+    # The exception's headers reach the client: a 429's Retry-After and
+    # rate-limit headers, a 405's Allow.
     return JSONResponse(
         status_code=exc.status_code,
         content=Error(
@@ -46,6 +48,7 @@ def http_exception_handler(request: Request, exc: Exception) -> JSONResponse:
             type="HTTPException",
             detail={"code": exc.status_code},
         ).model_dump(),
+        headers=exc.headers,
     )
 
 

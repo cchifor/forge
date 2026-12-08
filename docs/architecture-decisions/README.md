@@ -25,3 +25,4 @@ proposals.
 | [014](ADR-014-a-node-http-service-without-a-database.md) | A Node HTTP service without a database | Proposed |
 | [015](ADR-015-frontend-application-templates-layouts-and-menus.md) | Frontend application templates, with layouts, menus and routing from the configuration | Proposed |
 | [016](ADR-016-a-live-query-extra-for-the-vue-template.md) | A live-query extra for the Vue template | Accepted |
+| [017](ADR-017-a-rate-limit-key-port-for-the-gatekeeper.md) | A rate-limit key port for the gatekeeper | Proposed |

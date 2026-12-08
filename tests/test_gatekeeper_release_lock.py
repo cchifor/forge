@@ -50,6 +50,16 @@ class _WatchError(Exception):
     pass
 
 
+class _Counter:
+    """Stands in for a prometheus_client counter."""
+
+    def __init__(self) -> None:
+        self.value = 0
+
+    def inc(self) -> None:
+        self.value += 1
+
+
 def _load_redis_module() -> types.ModuleType:
     stubs = {
         "redis": types.ModuleType("redis"),
@@ -58,8 +68,11 @@ def _load_redis_module() -> types.ModuleType:
         "app.gatekeeper": types.ModuleType("app.gatekeeper"),
         "app.middleware": types.ModuleType("app.middleware"),
         "app.gatekeeper.config": types.ModuleType("app.gatekeeper.config"),
+        "app.gatekeeper.metrics": types.ModuleType("app.gatekeeper.metrics"),
         "app.middleware.log_redaction": types.ModuleType("app.middleware.log_redaction"),
     }
+    stubs["app.gatekeeper.metrics"].REDIS_FALLBACK_EVENTS = _Counter()  # type: ignore[attr-defined]
+    stubs["app.gatekeeper.metrics"].REDIS_RECONNECTIONS = _Counter()  # type: ignore[attr-defined]
     aio = stubs["redis.asyncio"]
     aio.Redis = object  # type: ignore[attr-defined]
     aio.ConnectionError = _RedisError  # type: ignore[attr-defined]
