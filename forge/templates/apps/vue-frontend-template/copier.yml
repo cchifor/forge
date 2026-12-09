@@ -81,6 +81,74 @@ ui_kit:
   default: "shadcn"
   help: "Component library (set by forge from FrontendConfig.ui_kit; see forge.ui_kits)"
 
+dev_server_host:
+  type: str
+  when: false
+  default: "app.localhost"
+  help: "The host Traefik routes to this app, which the dev server admits (set by forge from the topology)"
+
+dev_server:
+  type: bool
+  when: false
+  default: false
+  help: "Also render vite.dev.config.ts for docker-compose.dev.yaml (set by forge from FrontendConfig.dev_server)"
+
+nuxt_ui_version:
+  type: str
+  when: false
+  default: "4.12.0"
+  help: "The @nuxt/ui release of the nuxt-ui kit (set by forge from forge.ui_kits.NUXT_UI_VERSION)"
+
+nuxt_ui_primary:
+  type: str
+  when: false
+  default: "blue"
+  help: "Tailwind palette behind Nuxt UI's primary colour (set by forge from default_color_scheme)"
+
+security_csp:
+  type: bool
+  when: false
+  default: false
+  help: "Build for the security.csp policy: the nonce placeholder (set by forge; see forge.frontend_csp)"
+
+# ─── Application template (ADR-015; set by forge from forge.frontend_app) ───
+
+app_template:
+  type: str
+  when: false
+  default: "crud-app"
+  help: "crud-app (sample pages and CRUD) or app-shell (boilerplate, configurable shell, no pages)"
+
+extras:
+  type: str
+  when: false
+  default: "home,profile,settings,health,confirm,list_helpers,forms,capabilities,event_stream,layout_helpers,msw"
+  help: "Comma-separated extras the app renders; crud-app renders every one"
+
+auth_runtime:
+  type: str
+  when: false
+  default: "forge"
+  help: "forge (useAuth and the session-timeout composable) or project (the project's own contract)"
+
+session_dialog:
+  type: str
+  when: false
+  default: "builtin"
+  help: "builtin (forge mounts its session-timeout dialog), project or none"
+
+builtin_pages:
+  type: str
+  when: false
+  default: ""
+  help: "Comma-separated system pages an app-shell app takes from forge (sign_in, not_found, auth_stuck, forbidden)"
+
+application:
+  type: str
+  when: false
+  default: "{}"
+  help: "The app-shell's resolved layouts, menus and routing as JSON (src/shared/application/config.ts)"
+
 consumed_services:
   type: str
   default: ""
@@ -136,6 +204,7 @@ keycloak_client_id:
 default_color_scheme:
   type: str
   default: "blue"
+  help: "The first eight for shadcn; nuxt-ui also takes any Tailwind CSS palette name"
   choices:
     - blue
     - indigo
@@ -145,6 +214,25 @@ default_color_scheme:
     - red
     - amber
     - cyan
+    - slate
+    - gray
+    - zinc
+    - neutral
+    - stone
+    - mauve
+    - olive
+    - mist
+    - taupe
+    - orange
+    - yellow
+    - lime
+    - emerald
+    - sky
+    - violet
+    - purple
+    - fuchsia
+    - pink
+    - rose
 
 # ─── Tasks (post-generation) ───
 

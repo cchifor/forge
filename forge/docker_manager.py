@@ -5,15 +5,17 @@ from __future__ import annotations
 import hashlib
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from jinja2 import Environment, FileSystemLoader
 
+from forge.backend_app_templates import backend_uses_database
 from forge.config import (
-    DEFAULT_REALM,
     TRAEFIK_DASHBOARD_PORT,
     BackendLanguage,
+    FrontendConfig,
     FrontendFramework,
     ProjectConfig,
 )
@@ -21,6 +23,11 @@ from forge.config._topology import (
     backend_topology_entry,
     compute_render_postgres,
     compute_rendered_infra,
+    database_backends,
+    frontend_host_rule,
+    frontend_topology_entry,
+    option_value,
+    project_keycloak_realm,
 )
 from forge.errors import GeneratorError
 from forge.services.registry import get_services_for_capabilities
@@ -38,6 +45,55 @@ BUILD_DIR = {
 
 
 # -- Rendering ----------------------------------------------------------------
+
+# The tenant the dev user and self-registered users start in; the gatekeeper's
+# DEFAULT_TENANT_ID and the backends' dev identity use the same value.
+DEFAULT_TENANT_ID = "00000000-0000-0000-0000-000000000001"
+
+
+def keycloak_tenant_source(options: Mapping[str, object]) -> str:
+    """``auth.keycloak_tenant_source``, defaulted."""
+    return str(option_value(options, "auth.keycloak_tenant_source"))
+
+
+def keycloak_self_registration(options: Mapping[str, object]) -> str:
+    """``auth.keycloak_self_registration``, defaulted."""
+    return str(option_value(options, "auth.keycloak_self_registration"))
+
+
+def app_origins(config: ProjectConfig) -> list[str]:
+    """Origins the apps are served from in Compose: the primary on Traefik's
+    ``app.localhost``, every further frontend on ``<label>.localhost``."""
+    return [
+        "http://app.localhost",
+        *(f"http://{label}.localhost" for label in config.frontend_host_labels),
+    ]
+
+
+# Placeholders for the chart's hosts in its copy of the realm; templates/infra.yaml
+# replaces them with ingress.host and each further frontend's host at install.
+HELM_APP_HOST = "__APP_HOST__"
+
+
+def helm_realm_json(config: ProjectConfig, realm_json: str) -> str:
+    """The realm for the Helm chart: the gatekeeper client also accepts the
+    ingress origins, as placeholders the chart fills from its values."""
+    import json  # noqa: PLC0415
+
+    realm = json.loads(realm_json)
+    origins = [
+        f"https://{HELM_APP_HOST}",
+        *(f"https://__APP_HOST_{label}__" for label in config.frontend_host_labels),
+    ]
+    for client in realm.get("clients", []):
+        if client.get("clientId") != "gatekeeper":
+            continue
+        client["redirectUris"] = [*client["redirectUris"], *(f"{o}/callback" for o in origins)]
+        client["webOrigins"] = [*client["webOrigins"], *origins]
+        attributes = client.setdefault("attributes", {})
+        logout = [u for u in attributes.get("post.logout.redirect.uris", "").split("##") if u]
+        attributes["post.logout.redirect.uris"] = "##".join([*logout, *(f"{o}/*" for o in origins)])
+    return json.dumps(realm, indent=2) + "\n"
 
 
 def _jinja_env() -> Environment:
@@ -73,6 +129,7 @@ def render_compose(
     env = _jinja_env()
     template = env.get_template("deploy/docker-compose.yml.j2")
 
+    keycloak_realm = project_keycloak_realm(config)
     extra_services: list[dict[str, object]] = []
     extra_volumes: list[str] = []
     if plan is not None:
@@ -84,9 +141,22 @@ def render_compose(
         for svc in get_services_for_capabilities(sorted(plan.capabilities)):
             block = svc.as_compose_dict()
             if svc.name == "gatekeeper":
-                block.setdefault("environment", {})["API_KEYS_ENABLED"] = (
+                env = block.setdefault("environment", {})
+                env["API_KEYS_ENABLED"] = (
                     "true" if plan.option_values.get("auth.api_keys") else "false"
                 )
+                env["TENANT_SOURCE"] = keycloak_tenant_source(plan.option_values)
+                env["SELF_REGISTRATION"] = keycloak_self_registration(plan.option_values)
+                if config.frontend_host_labels:
+                    # Hosts of the frontends beside the primary, which the
+                    # gatekeeper resolves to the project's realm and tenant.
+                    block["environment"]["GATEKEEPER_FRONTEND_HOST_LABELS"] = ",".join(
+                        config.frontend_host_labels
+                    )
+            if svc.name in {"gatekeeper", "keycloak-realm-sync"}:
+                # One realm name everywhere: the realm JSON, the gatekeeper and
+                # the realm sync all read it from the project config.
+                block.setdefault("environment", {})["KEYCLOAK_ADMIN_REALM"] = keycloak_realm
             extra_services.append({"name": svc.name, "block": block})
             for vol in svc.named_volumes:
                 if vol not in seen_volumes:
@@ -110,6 +180,7 @@ def render_compose(
             "platform_auth_sdk_python",
             "platform_auth_sdk_node",
             "platform_auth_sdk_rust",
+            "platform_auth_sdk_go",
         }
     )
 
@@ -124,8 +195,9 @@ def render_compose(
     # per-backend migrate sidecars. Keycloak has its own DB needs, so the
     # postgres service still renders when it's enabled.
     database_mode = config.database_mode
+    owners = database_backends(config.backends)
     render_postgres = compute_render_postgres(
-        has_backends=bool(config.backends),
+        has_backends=bool(owners),
         database_mode=database_mode,
         include_keycloak=config.include_keycloak,
     )
@@ -142,7 +214,13 @@ def render_compose(
         extra_service_names=tuple(str(svc["name"]) for svc in extra_services),
     )
 
-    backends_ctx = [backend_topology_entry(bc, synthesis, rendered_infra) for bc in config.backends]
+    options = plan.option_values if plan is not None else config.options
+    backends_ctx = [
+        backend_topology_entry(
+            bc, synthesis, rendered_infra, options=options, database_mode=database_mode
+        )
+        for bc in config.backends
+    ]
 
     # Primary backend (first) for backward-compat references
     primary = config.backend
@@ -154,7 +232,10 @@ def render_compose(
         "backend_language": primary.language.value if primary else "python",
         "backend_slug": config.backend_slug,
         "backend_port": primary.server_port if primary else 5000,
-        "db_name": config.backend_slug.replace("-", "_"),
+        # Postgres's own database: the first backend that owns one, so a leading
+        # http-service backend does not leave a stray database behind; with none
+        # (Postgres rendered for Keycloak alone), the image's default database.
+        "db_name": owners[0].name.replace("-", "_") if owners else "postgres",
         "has_frontend": has_frontend,
         "frontend_slug": config.frontend_slug if has_frontend else "",
         "frontend_port": (
@@ -165,13 +246,7 @@ def render_compose(
         "traefik_dashboard_port": TRAEFIK_DASHBOARD_PORT,
         "database_mode": database_mode,
         "render_postgres": render_postgres,
-        "keycloak_realm": (
-            config.frontend.keycloak_realm
-            if config.frontend
-            and config.include_keycloak
-            and config.frontend.keycloak_realm != "master"
-            else DEFAULT_REALM
-        ),
+        "keycloak_realm": keycloak_realm,
         "keycloak_client_id": (
             config.frontend.keycloak_client_id
             if config.frontend and config.include_keycloak
@@ -179,6 +254,14 @@ def render_compose(
         ),
         "extra_services": extra_services,
         "extra_volumes": extra_volumes,
+        # Frontends beside the primary, and the host rule backend routers
+        # match (every frontend's host; app.localhost alone for one frontend).
+        "extra_frontends": [
+            frontend_topology_entry(config, fc)
+            for fc in config.active_frontends
+            if not config.is_primary_frontend(fc)
+        ],
+        "frontend_host_rule": frontend_host_rule(config),
     }
 
     output = template.render(context)
@@ -209,17 +292,14 @@ def render_compose(
 def _project_has_node(config: ProjectConfig, active_fragments: set[str]) -> bool:
     if any(b.language == BackendLanguage.NODE for b in config.backends):
         return True
-    if config.frontend is not None and config.frontend.framework in (
-        FrontendFramework.VUE,
-        FrontendFramework.SVELTE,
-    ):
-        return True
-    # A node-based plugin frontend (e.g. Solid/Qwik) also needs the npm
-    # workspace root — its FrontendSpec declares node_based.
-    if config.frontend is not None:
-        from forge.config import FRONTEND_SPECS  # noqa: PLC0415
+    from forge.config import FRONTEND_SPECS  # noqa: PLC0415
 
-        spec = FRONTEND_SPECS.get(config.frontend.framework.value)
+    for fc in config.active_frontends:
+        if fc.framework in (FrontendFramework.VUE, FrontendFramework.SVELTE):
+            return True
+        # A node-based plugin frontend (e.g. Solid/Qwik) also needs the npm
+        # workspace root — its FrontendSpec declares node_based.
+        spec = FRONTEND_SPECS.get(fc.framework.value)
         if spec is not None and spec.node_based:
             return True
     return "platform_auth_sdk_node" in active_fragments
@@ -229,6 +309,27 @@ def _project_has_rust(config: ProjectConfig, active_fragments: set[str]) -> bool
     if any(b.language == BackendLanguage.RUST for b in config.backends):
         return True
     return "platform_auth_sdk_rust" in active_fragments
+
+
+#: The lowest patch of a Node major the workspace root accepts, where it is not ``.0.0``.
+_NODE_FLOORS = {22: "22.18.0"}
+
+
+def _workspace_node_engine(config: ProjectConfig) -> str:
+    """The workspace root's ``engines.node``: the oldest Node a member installs from it on.
+
+    A Node service keeps the ``node_version`` its recipe records and runs ``npm ci`` at the
+    root in its image; the frontends and SDKs are on forge's default, the registry's first.
+    """
+    from forge.config import BACKEND_REGISTRY  # noqa: PLC0415
+
+    majors = [
+        int(b.node_version.split(".")[0])
+        for b in config.backends
+        if b.language == BackendLanguage.NODE
+    ]
+    major = min([*majors, int(BACKEND_REGISTRY[BackendLanguage.NODE].version_choices[0])])
+    return ">=" + _NODE_FLOORS.get(major, f"{major}.0.0")
 
 
 def render_workspace_package_json(
@@ -250,6 +351,7 @@ def render_workspace_package_json(
         {
             "project_slug": config.project_slug,
             "project_name": config.project_name,
+            "node_engine": _workspace_node_engine(config),
         }
     )
     pkg_path = project_root / "package.json"
@@ -305,10 +407,15 @@ def render_workspace_cargo_toml(
     return cargo_path
 
 
-def render_frontend_dockerfile(config: ProjectConfig, frontend_dir: Path) -> Path:
-    """Render a two-stage production Dockerfile into the frontend directory."""
+def render_frontend_dockerfile(
+    config: ProjectConfig, frontend_dir: Path, frontend: FrontendConfig | None = None
+) -> Path:
+    """Render a two-stage production Dockerfile into the frontend directory.
+
+    ``frontend`` defaults to the primary.
+    """
     env = _jinja_env()
-    fc = config.frontend
+    fc = frontend or config.frontend
     if fc is None:
         raise ValueError("render_frontend_dockerfile called without a frontend configured")
 
@@ -326,12 +433,141 @@ def render_frontend_dockerfile(config: ProjectConfig, frontend_dir: Path) -> Pat
         context = {
             "package_manager": fc.package_manager,
             "build_dir": build_dir,
+            "dev_server": fc.dev_server,
+            "server_port": fc.server_port,
         }
 
     output = template.render(context)
     dockerfile_path = frontend_dir / "Dockerfile"
     dockerfile_path.write_text(output, encoding="utf-8")
     return dockerfile_path
+
+
+# What starts the stack with the dev-server overlay (docker-compose.dev.yaml). The
+# automatic boot cannot: it runs the base file alone, which serves nginx.
+DEV_STACK_COMMAND = (
+    "docker compose -f docker-compose.yml -f docker-compose.dev.yaml up --build --watch"
+)
+
+DEV_OVERLAY = "docker-compose.dev.yaml"
+
+# The lockfile each package manager writes, which a dependency change rebuilds.
+_LOCKFILES = {
+    "npm": "package-lock.json",
+    "pnpm": "pnpm-lock.yaml",
+    "yarn": "yarn.lock",
+}
+
+
+def _lockfile(fc: FrontendConfig) -> str:
+    return _LOCKFILES.get(fc.package_manager, "package-lock.json")
+
+
+_DEV_SERVER_README = """
+## Hot reload in Docker Compose
+
+This app also runs as a Vite dev server in the project's Compose stack, behind the same
+Traefik router and host as the built app. From the project root:
+
+```bash
+{command}
+```
+
+- Needs Docker Compose 2.39.4 or newer.
+- Edits under `apps/{slug}` sync into the container; a change to `package.json` or the
+  lockfile rebuilds the image.
+- No content-security policy applies and nginx is not in the path, so check security
+  headers on the built image (`docker compose up --build`).
+- The generated stack does not route the sign-in paths (`/auth/*`) on any frontend. With auth
+  on, the app redirects to `/auth/login` as it does in the built stack; generate with auth off
+  for a hot-reload loop without sign-in, or route the gatekeeper in your own Compose overlay.
+- Turn it off with `dev_server: false` and `forge --update`.
+"""
+
+
+def append_dev_server_readme(
+    config: ProjectConfig, frontend_dir: Path, frontend: FrontendConfig | None = None
+) -> Path | None:
+    """Add the hot-reload section to the app's README, which the Vue template writes.
+
+    Done here rather than in the template's post-generate script so a project without
+    ``dev_server`` keeps that script, and every other file, byte for byte.
+    """
+    readme = frontend_dir / "README.md"
+    if not readme.is_file():
+        return None
+    text = readme.read_text(encoding="utf-8")
+    if "## Hot reload in Docker Compose" in text:
+        return readme
+    fc = frontend or config.frontend
+    slug = fc.name if fc is not None else config.frontend_slug
+    section = _DEV_SERVER_README.format(command=DEV_STACK_COMMAND, slug=slug)
+    readme.write_text(text.rstrip("\n") + "\n" + section, encoding="utf-8")
+    return readme
+
+
+def is_dev_server_file(relative: str) -> bool:
+    """Whether a project path is one ``frontend.dev_server`` makes forge write.
+
+    The overlay is one file at the project root; each app has a wrapper next to its
+    ``vite.config.ts``. Judged by name, not by which apps currently have the option, so a
+    file an earlier update left behind is still recognised once the option is off.
+    """
+    return relative == DEV_OVERLAY or (
+        relative.startswith("apps/") and relative.endswith("/vite.dev.config.ts")
+    )
+
+
+def render_dev_overlay(config: ProjectConfig, project_root: Path) -> Path:
+    """Render ``docker-compose.dev.yaml``, the Vite dev-server overlay (ADR-013).
+
+    It overrides the compose service of every frontend that has ``dev_server``: the
+    ``dev`` Dockerfile stage as the build target, the router's service port set to the
+    dev server's, a Node health check, and the Compose Watch rules that sync the app
+    into the container. The primary frontend's service is ``frontend``; a further
+    frontend's is its DNS name, as in ``docker-compose.yml``.
+    """
+    apps = [
+        {
+            "service": "frontend" if config.is_primary_frontend(fc) else fc.dns_name,
+            "name": fc.name,
+            "port": fc.server_port,
+            "lockfile": _lockfile(fc),
+        }
+        for fc in config.active_frontends
+        if fc.dev_server
+    ]
+    if not apps:
+        raise ValueError("render_dev_overlay called without a frontend that has dev_server")
+    template = _jinja_env().get_template("deploy/docker-compose.dev.yaml.j2")
+    output = template.render({"apps": apps, "image_prefix": config.project_slug.lower()})
+    overlay_path = project_root / DEV_OVERLAY
+    overlay_path.write_text(output, encoding="utf-8")
+    return overlay_path
+
+
+def render_frontend_dockerignore(
+    config: ProjectConfig, frontend_dir: Path, frontend: FrontendConfig | None = None
+) -> Path:
+    """Render the ``.dockerignore`` of a frontend image's build context.
+
+    The build context is the whole application directory, and ``COPY . .``
+    merges a directory file by file over what the image already holds. The
+    Dockerfile installs from the lockfile and builds from source, so a host
+    install, build output and ``.env.*.local`` files (which ``vite build``
+    reads) stay out of the context. ``frontend`` defaults to the primary.
+    """
+    env = _jinja_env()
+    fc = frontend or config.frontend
+    if fc is None:
+        raise ValueError("render_frontend_dockerignore called without a frontend configured")
+
+    flavour = "flutter" if fc.framework == FrontendFramework.FLUTTER else "node"
+    template = env.get_template(f"deploy/dockerignore.{flavour}.j2")
+    output = template.render({})
+    dockerignore_path = frontend_dir / ".dockerignore"
+    dockerignore_path.write_text(output, encoding="utf-8")
+    return dockerignore_path
 
 
 def render_keycloak_realm(
@@ -367,11 +603,16 @@ def render_keycloak_realm(
     )
     context = {
         "project_name": config.project_name,
-        "keycloak_realm": (
-            fc.keycloak_realm
-            if fc and fc.keycloak_realm and fc.keycloak_realm != "master"
-            else DEFAULT_REALM
-        ),
+        "keycloak_realm": project_keycloak_realm(config),
+        # auth.keycloak_tenant_source=organization: enable organizations, seed
+        # the dev organization and map the active one's id into the token.
+        "organizations": keycloak_tenant_source(config.options) == "organization",
+        # auth.keycloak_self_registration: off closes registration;
+        # own_organization lets the gatekeeper create organizations.
+        "self_registration": keycloak_self_registration(config.options),
+        # The gatekeeper's logout returns to the app's own origin only.
+        "app_origins": app_origins(config),
+        "default_tenant_id": DEFAULT_TENANT_ID,
         "keycloak_client_id": (
             fc.keycloak_client_id if fc and fc.keycloak_client_id else config.project_slug
         ),
@@ -425,6 +666,9 @@ def render_init_db(
     extra_dbs = set()
     if config.database_mode != "none":
         for bc in config.backends:
+            if not backend_uses_database(bc.language, bc.app_template):
+                continue
+
             db_name = bc.name.replace("-", "_")
             extra_dbs.add(db_name)
     if config.include_keycloak:
@@ -440,7 +684,28 @@ def render_init_db(
     init_path.parent.mkdir(parents=True, exist_ok=True)
     # Write with LF line endings (CRLF breaks shebang in Linux containers)
     init_path.write_bytes(output.replace("\r\n", "\n").encode("utf-8"))
+    # Executable, so the Postgres image runs it by its shebang. Its entrypoint
+    # executes a ``*.sh`` init script when ``[ -x ]`` holds and sources it
+    # otherwise; Docker Desktop's file sharing reports a bind-mounted 0644 file
+    # as executable yet refuses to execute it (exit 126), so no database but
+    # POSTGRES_DB was created there. On Windows, chmod only clears read-only.
+    init_path.chmod(0o755)
     return init_path
+
+
+def render_db_app_role_script(config: ProjectConfig, project_root: Path) -> Path:
+    """Write the ``database.rls_app_role`` provisioning script.
+
+    One source for the Compose ``<backend>-db-role`` job and the Helm migrate
+    Job (the generator copies it into the chart's ``files/``).
+    """
+    del config  # same script for every project; the role comes from env
+    script = project_root / "deploy" / "compose" / "db-app-role.sh"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    source = TEMPLATES_DIR / "deploy" / "db-app-role.sh"
+    script.write_bytes(source.read_bytes().replace(b"\r\n", b"\n"))
+    script.chmod(0o755)
+    return script
 
 
 def render_service_registry(
@@ -559,11 +824,27 @@ def render_service_registry(
     return registry_path
 
 
-def render_nginx_conf(config: ProjectConfig, frontend_dir: Path) -> Path:
-    """Render nginx.conf into the frontend directory (static files + SPA fallback only)."""
+def render_nginx_conf(
+    config: ProjectConfig, frontend_dir: Path, frontend: FrontendConfig | None = None
+) -> Path:
+    """Render nginx.conf into the frontend directory.
+
+    It serves the static build with an SPA fallback and, under ``security.csp``,
+    the headers and nonce policy of :mod:`forge.frontend_csp` for ``frontend``
+    (default: the primary).
+    """
+    from forge import frontend_csp  # noqa: PLC0415
+
     env = _jinja_env()
     template = env.get_template("deploy/nginx.conf.j2")
-    output = template.render({})
+    output = template.render(
+        {
+            "security_headers": frontend_csp.security_headers(config, frontend),
+            "content_security_policy": frontend_csp.content_security_policy(config, frontend),
+            "nonce_placeholder": frontend_csp.NONCE_PLACEHOLDER,
+            "nonce_variable": frontend_csp.NONCE_VARIABLE,
+        }
+    )
     nginx_path = frontend_dir / "nginx.conf"
     nginx_path.write_text(output, encoding="utf-8")
     return nginx_path

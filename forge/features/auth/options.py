@@ -34,13 +34,13 @@ Layer discriminator for the authentication subsystem. ``generate`` ships
 the platform-auth model end-to-end:
 
 - Per-language verifier SDKs at ``<project>/packages/platform-auth*/``
-  (Python / Node / Rust). Each ships ``AuthGuard``, ``IdentityContext``,
+  (Python / Node / Rust / Go). Each ships ``AuthGuard``, ``IdentityContext``,
   multi-issuer ``JWKSCache`` with stale-serve, ``MayActPolicy`` (RFC 8693),
   ``IssuerTrustMap``, ``RevocationStore``, scope-matching with wildcards,
   test-token minter. Cross-language correctness gated by the shared
   17-scenario parity spec at ``forge/tests/contract/auth_sdk_parity/``.
 - Per-language service-template middleware that wires the SDK into
-  FastAPI / Fastify / Axum: single-pass verification, request-state
+  FastAPI / Fastify / Axum / net/http: single-pass verification, request-state
   binding, RFC 7807 problem-response error mapping, identical
   ``/health`` / ``/metrics`` / ``/docs`` skip-list across all three
   backends.
@@ -60,7 +60,7 @@ existing 1.1.x projects across the cutover.
 ``none`` skips the auth stack entirely — useful for stateless
 internal-only services running behind a trusted boundary.
 
-BACKENDS: python + node + rust (SDKs + middleware are tier-1).
+BACKENDS: python + node + rust + go (SDKs + middleware are tier-1).
 ENDPOINTS: none directly — the SDKs are libraries; service templates
 wire them into request middleware.
 REQUIRES: Keycloak realm (existing) for the human-login flow;
@@ -81,6 +81,9 @@ Gatekeeper container (Phase 2 cutover) to mint internal JWTs.""",
                     # ``session_timeout_service.dart``) — no collision
                     # with the existing per-frontend auth files.
                     "platform_auth_session_timeout_vue",
+                    # Vue's dialog over it, which an app-shell app with a
+                    # dialog of its own does not take (ADR-015).
+                    "platform_auth_session_dialog_vue",
                     "platform_auth_session_timeout_svelte",
                     "platform_auth_session_timeout_flutter",
                     # Phase 3 Wave 2 (cut over) — Python service-template
@@ -112,6 +115,8 @@ Gatekeeper container (Phase 2 cutover) to mint internal JWTs.""",
                     # ``app.rs`` adds the ``axum::middleware::from_fn``
                     # auth_middleware layer.
                     "platform_auth_rust_middleware",
+                    # Go service middleware; pulls in platform_auth_sdk_go.
+                    "platform_auth_go_middleware",
                     # The token issuer (Gatekeeper / OIDC / in-memory) is no
                     # longer part of this bundle — it is selected by the
                     # ``auth.provider`` sub-discriminator below so the SDK +
@@ -142,8 +147,10 @@ selects *which* issuer the stack is wired to:
   container (token authority + BFF session manager, RFC 8693 token-exchange).
   Batteries-included; this reproduces today's behaviour exactly.
 - ``in_memory``: a zero-dependency dev issuer that mints test JWTs in-process
-  (no Keycloak / Gatekeeper / Redis). For local dev + tests only; refused on
-  a production posture.
+  (no Keycloak / Gatekeeper / Redis). For local dev + tests only: the service
+  starts only when ``ENV`` (else ``ENVIRONMENT`` on Python, ``APP_ENV`` on Go,
+  as each service's own config reads it) is development, dev, local, test or
+  testing; anything else, ``ci`` and unset included, is refused.
 - ``oidc_generic``: point the SDK at any external OIDC issuer (Keycloak
   direct, Auth0, Cognito, Okta) via OIDC discovery + JWKS — no Gatekeeper
   container generated. Issuer is env-driven (``AUTH_PROVIDER_*``).
@@ -188,6 +195,77 @@ Administrators issue tenant-bound keys with explicit scopes limited to their own
 verified scopes. Services must enforce those scopes and resource ownership.
 Generated Compose sets API_KEYS_ENABLED; other deployments must set it explicitly.
 Keys are disabled by default, including their management routes.""",
+            category=FeatureCategory.PLATFORM,
+        )
+    )
+
+    api.add_option(
+        Option(
+            path="auth.keycloak_tenant_source",
+            type=OptionType.ENUM,
+            default="organization",
+            options=("organization", "user_attribute"),
+            summary="Where the Gatekeeper takes each user's tenant from in Keycloak.",
+            description="""\
+How the Gatekeeper decides which tenant a signed-in user belongs to. The
+tenant becomes the ``https://forge/tenant_id`` claim of the internal token,
+which the services isolate data by.
+
+- ``organization`` (default): Keycloak Organizations (Keycloak 26+). The realm
+  enables organizations and seeds one for the dev user; sign-in requests the
+  ``organization`` scope, and the active organization's id is the tenant. A
+  member of several organizations picks one at sign-in and switches with a
+  form ``POST /auth/organization`` (``alias``); ``/auth/login?idp=<alias>``
+  passes ``kc_idp_hint`` to go straight to an organization's identity
+  provider. A user in no organization cannot sign in unless
+  ``auth.keycloak_self_registration=own_organization``.
+- ``user_attribute``: the ``tenant_id`` user attribute, set by an
+  administrator (or, with ``auth.keycloak_self_registration=default_tenant``,
+  the default tenant for every self-registered user).
+
+A host with a TMS ``tenant-route`` keeps the TMS model in both modes: TMS
+pins the host to one tenant and its realm's ``tenant_id`` claim is used.
+
+Only for ``auth.provider=gatekeeper``. Sets the Gatekeeper's ``TENANT_SOURCE``
+and the realm's organization settings.""",
+            category=FeatureCategory.PLATFORM,
+        )
+    )
+
+    api.add_option(
+        Option(
+            path="auth.keycloak_self_registration",
+            type=OptionType.ENUM,
+            default="off",
+            options=("off", "own_organization", "default_tenant"),
+            summary="Whether users can sign themselves up, and which tenant they get.",
+            description="""\
+Self-registration through the realm's registration form.
+
+- ``off`` (default): the realm does not offer registration. Users are created
+  by an administrator (or an identity provider) with their tenant: added to an
+  organization, or given the ``tenant_id`` attribute. A user without a tenant
+  is refused at sign-in and their Keycloak session is ended.
+- ``own_organization`` (``auth.keycloak_tenant_source=organization``): the
+  realm offers registration. On the first sign-in of a user in no
+  organization the Gatekeeper creates an organization with that user as its
+  only member, through the Keycloak Admin API, and signs them in to it, so
+  every sign-up starts its own tenant. Only a verified email gets an
+  organization (it is named after it): the realm turns on ``verifyEmail``,
+  so configure its SMTP server. The Gatekeeper's service account is granted
+  ``manage-realm`` for this, a realm-wide administration role: whoever holds
+  the Gatekeeper's client secret can also change the realm's authentication
+  flows, password policy, identity providers and SMTP settings, so keep that
+  secret as you would a realm administrator's password. Nothing limits how
+  many sign-ups (organizations) are created: consider a captcha or rate
+  limit on the registration form.
+- ``default_tenant`` (``auth.keycloak_tenant_source=user_attribute``): the
+  realm offers registration, and a user without a ``tenant_id`` attribute is
+  given the default tenant at their first sign-in. Every self-registered user
+  shares that tenant and its data: only for a single-tenant application.
+
+Sets the Gatekeeper's ``SELF_REGISTRATION`` and the realm's
+``registrationAllowed`` and ``verifyEmail``.""",
             category=FeatureCategory.PLATFORM,
         )
     )

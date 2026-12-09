@@ -88,6 +88,7 @@ def register_all(api: ForgeAPI) -> None:
                 BackendLanguage.PYTHON: _GATEKEEPER_IMPL,
                 BackendLanguage.NODE: _GATEKEEPER_IMPL,
                 BackendLanguage.RUST: _GATEKEEPER_IMPL,
+                BackendLanguage.GO: _GATEKEEPER_IMPL,
             },
             # ``gatekeeper`` keys the fragment's own declarative compose.yaml
             # entry into ``plan.capabilities``; ``redis`` pulls in the BFF
@@ -172,11 +173,27 @@ def register_all(api: ForgeAPI) -> None:
         )
     )
 
+    # Go SDK at ``<project>/packages/platform-auth-go/`` (module
+    # ``forge.local/platform-auth-go``). Go services require it through the
+    # base template's go.mod ``replace`` directive (gated on
+    # ``include_platform_auth``), so the impl declares no dependencies.
+    api.add_fragment(
+        Fragment(
+            name="platform_auth_sdk_go",
+            implementations={
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("platform_auth_sdk_go", "go"),
+                    scope="project",
+                ),
+            },
+        )
+    )
+
     # Phase 8 — Frontend session-timeout (Vue).
     #
-    # Project-scoped, language-agnostic ("all"): ships ``useSessionTimeout``
-    # composable + ``SessionTimeoutModal`` component into the active Vue
-    # frontend tree (``apps/frontend/src/...``). Implements the BFF +
+    # Project-scoped, language-agnostic ("all"): ships the ``useSessionTimeout``
+    # composable into the active Vue frontend tree (``apps/frontend/src/...``);
+    # its dialog is ``platform_auth_session_dialog_vue`` below. Implements the BFF +
     # session-timeout SPA pattern from platform's RFC verbatim:
     #   - drift-immune countdown via Date.now() against idleExpiresAt
     #   - cross-tab leader election via BroadcastChannel
@@ -202,6 +219,31 @@ def register_all(api: ForgeAPI) -> None:
                 ),
             },
             target_frontends=(FrontendFramework.VUE,),
+        )
+    )
+
+    # The Vue session-timeout dialog (``SessionTimeoutModal``) over the
+    # composable, a fragment of its own so that an ``app-shell`` app whose
+    # ``auth.session_dialog`` is the project's receives none (ADR-015;
+    # ``forge.frontend_app.SESSION_DIALOG_FRAGMENTS``). ``crud-app`` always
+    # takes it, as it took the composable's files before.
+    api.add_fragment(
+        Fragment(
+            name="platform_auth_session_dialog_vue",
+            implementations={
+                BackendLanguage.PYTHON: FragmentImplSpec(
+                    fragment_dir=_impl("platform_auth_session_dialog_vue", "all"),
+                    scope="project",
+                ),
+            },
+            depends_on=("platform_auth_session_timeout_vue",),
+            target_frontends=(FrontendFramework.VUE,),
+            frontend_skip_reason=(
+                "The Svelte and Flutter session-timeout fragments ship their dialog "
+                "with the composable; only Vue's app-shell lets a project bring a "
+                "dialog of its own (auth.session_dialog, ADR-015), so only Vue's "
+                "dialog is a fragment apart."
+            ),
         )
     )
 
@@ -388,6 +430,25 @@ def register_all(api: ForgeAPI) -> None:
         )
     )
 
+    # Go service wiring: ``internal/middleware/platform_auth.go`` verifies the
+    # bearer and binds ``identity.IdentityContext``; ``app.InitPlatformAuth``
+    # builds the guard at FORGE:STARTUP_INIT from GATEKEEPER_ISSUER /
+    # SERVICE_AUDIENCE (falling back to security.auth.*). With
+    # security.auth.enabled=false, token-less requests get the dev identity.
+    api.add_fragment(
+        Fragment(
+            name="platform_auth_go_middleware",
+            implementations={
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("platform_auth_go_middleware", "go"),
+                    # in_memory swaps the startup guard and the binary's e2e test.
+                    reads_options=("auth.provider",),
+                ),
+            },
+            depends_on=("platform_auth_sdk_go",),
+        )
+    )
+
     # Phase 2 (continued) — Gatekeeper signing-key init service.
     #
     # One-shot init container that generates ECDSA P-256 signing keys to
@@ -408,6 +469,7 @@ def register_all(api: ForgeAPI) -> None:
                 BackendLanguage.PYTHON: _GATEKEEPER_KEYGEN_IMPL,
                 BackendLanguage.NODE: _GATEKEEPER_KEYGEN_IMPL,
                 BackendLanguage.RUST: _GATEKEEPER_KEYGEN_IMPL,
+                BackendLanguage.GO: _GATEKEEPER_KEYGEN_IMPL,
             },
             # The keygen init container's compose.yaml registers under
             # capability ``gatekeeper-keygen``; declaring it here pulls
@@ -433,6 +495,7 @@ def register_all(api: ForgeAPI) -> None:
                 BackendLanguage.PYTHON: _GATEKEEPER_REALM_SYNC_IMPL,
                 BackendLanguage.NODE: _GATEKEEPER_REALM_SYNC_IMPL,
                 BackendLanguage.RUST: _GATEKEEPER_REALM_SYNC_IMPL,
+                BackendLanguage.GO: _GATEKEEPER_REALM_SYNC_IMPL,
             },
             capabilities=("gatekeeper-realm-sync",),
         )
@@ -451,7 +514,7 @@ def register_all(api: ForgeAPI) -> None:
 
     # ``auth.provider=in_memory`` — zero-dependency dev token issuer.
     #
-    # Backend-scoped, Python-only (parity tier auto-derives to 3). Selected by
+    # Backend-scoped, Python and Go (parity tier auto-derives to 2). Selected by
     # the ``auth.provider`` sub-discriminator as an alternative to the
     # Gatekeeper container: instead of an external token authority, the service
     # mints + verifies ES256 dev tokens *in-process* (no Keycloak / Gatekeeper
@@ -470,6 +533,13 @@ def register_all(api: ForgeAPI) -> None:
     # ``platform_auth`` import), so the full chain resolves. For local-dev
     # convenience the issuer needs no infra capabilities at all — that is the
     # whole point of the provider.
+    #
+    # Go ships ``internal/devauth`` (issuer + JWKS over an in-process
+    # http.Client), ``app.InitInMemoryAuth`` and the ``/api/v1/dev/auth``
+    # routes; ``platform_auth_go_middleware`` calls InitInMemoryAuth in place
+    # of InitPlatformAuth and serves the token routes without a token. The Go
+    # implementation depends on that fragment: InitInMemoryAuth stores the
+    # ``platformAuthState`` its ``internal/app/platform_auth.go`` declares.
     api.add_fragment(
         Fragment(
             name="platform_auth_in_memory_provider",
@@ -478,8 +548,12 @@ def register_all(api: ForgeAPI) -> None:
                     fragment_dir=_impl("platform_auth_in_memory", "python"),
                     # Backend-scoped (default) — files land per Python backend.
                 ),
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("platform_auth_in_memory", "go"),
+                    dependencies=("github.com/golang-jwt/jwt/v5@v5.3.1",),
+                ),
             },
-            depends_on=("platform_auth_python_middleware",),
+            depends_on=("platform_auth_python_middleware", "platform_auth_go_middleware"),
         )
     )
 

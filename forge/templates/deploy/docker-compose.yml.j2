@@ -43,12 +43,40 @@ services:
 {% elif be.language == "rust" %}
       DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/{{ be.db_name }}"
     command: ["/app/migrate"]
+{% elif be.language == "go" %}
+      ENV: development
+      DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/{{ be.db_name }}"
+    command: ["/app/migrate"]
 {% endif %}
     depends_on:
       postgres:
         condition: service_healthy
     networks:
       - app-network
+{% if be.db_app_role %}
+
+  # ── Runtime role for {{ be.name }} (database.rls_app_role) ──
+  # Postgres skips RLS for the superuser that owns the tables, so the service
+  # connects as {{ be.db_app_role }} (NOSUPERUSER NOBYPASSRLS, no tables owned).
+  # Re-run after every migration so new tables are granted.
+  {{ be.name }}-db-role:
+    image: pgvector/pgvector:pg16
+    entrypoint: ["sh", "/db-app-role.sh"]
+    environment:
+      PGHOST: postgres
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      PGDATABASE: {{ be.db_name }}
+      APP_DB_ROLE: {{ be.db_app_role }}
+      APP_DB_PASSWORD: {{ be.db_app_role }}_dev
+    volumes:
+      - ./deploy/compose/db-app-role.sh:/db-app-role.sh:ro
+    depends_on:
+      {{ be.name }}-migrate:
+        condition: service_completed_successfully
+    networks:
+      - app-network
+{% endif %}
 {% endif %}
 
   # ── {{ be.name }} ──
@@ -56,8 +84,13 @@ services:
     build:
       context: ./services/{{ be.name }}
       dockerfile: Dockerfile
+{% if database_mode != "none" and be.has_migrations %}
       # See the {{ be.name }}-migrate build above — same rationale (the
       # ``packages`` context is only declared when a project-root packages/ ships).
+{% else %}
+      # The ``packages`` context is only declared when a project-root
+      # packages/ ships.
+{% endif %}
       additional_contexts:
 {% if has_project_sdks %}
         packages: ./packages
@@ -78,8 +111,12 @@ services:
       # a non-default port the ``{{ be.port }}:{{ be.port }}`` host map and the
       # Dockerfile healthcheck (both on {{ be.port }}) would hit a closed port.
       APP__SERVER__PORT: "{{ be.port }}"
-{% if database_mode != "none" %}
-      APP__DB__URL: "postgresql+asyncpg://postgres:postgres@postgres:5432/{{ be.db_name }}"
+{% if database_mode != "none" and be.uses_database | default(true) %}
+      APP__DB__URL: "postgresql+asyncpg://{{ be.db_app_role or 'postgres' }}:{{ (be.db_app_role ~ '_dev') if be.db_app_role else 'postgres' }}@postgres:5432/{{ be.db_name }}"
+{% endif %}
+{% if be.db_app_role %}
+      # {{ be.name }}-migrate migrates as the owner; {{ be.db_app_role }} cannot create tables.
+      MIGRATE_ON_START: "false"
 {% endif %}
 {% elif be.language == "node" %}
       NODE_ENV: development
@@ -89,19 +126,30 @@ services:
       # the schema default (5000) and the host:container port mapping
       # above would land on a closed port inside the container.
       APP__SERVER__PORT: "{{ be.port }}"
-{% if database_mode != "none" %}
+{% if database_mode != "none" and be.uses_database | default(true) %}
       # ``APP__DB__URL`` is consumed by the Zod schema; ``DATABASE_URL``
       # is what Prisma reads. Both must point at the in-network postgres
       # host or boot will fail (Zod) / migrations will misroute (Prisma).
-      APP__DB__URL: "postgresql://postgres:postgres@postgres:5432/{{ be.db_name }}"
-      DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/{{ be.db_name }}"
+      APP__DB__URL: "postgresql://{{ be.db_app_role or 'postgres' }}:{{ (be.db_app_role ~ '_dev') if be.db_app_role else 'postgres' }}@postgres:5432/{{ be.db_name }}"
+      DATABASE_URL: "postgresql://{{ be.db_app_role or 'postgres' }}:{{ (be.db_app_role ~ '_dev') if be.db_app_role else 'postgres' }}@postgres:5432/{{ be.db_name }}"
+{% if be.db_app_role %}
+      # under database.rls_app_role the server does not migrate: {{ be.name }}-migrate
+      # does, with the owner's URL; {{ be.db_app_role }} cannot create tables
+      MIGRATE_ON_START: "false"
+{% endif %}
 {% endif %}
 {% elif be.language == "rust" %}
       PORT: "{{ be.port }}"
-{% if database_mode != "none" %}
+{% if database_mode != "none" and be.uses_database | default(true) %}
       DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/{{ be.db_name }}"
 {% endif %}
       RUST_LOG: info
+{% elif be.language == "go" %}
+      ENV: development
+      PORT: "{{ be.port }}"
+{% if database_mode != "none" and be.uses_database | default(true) %}
+      DATABASE_URL: "postgresql://{{ be.db_app_role or 'postgres' }}:{{ (be.db_app_role ~ '_dev') if be.db_app_role else 'postgres' }}@postgres:5432/{{ be.db_name }}"
+{% endif %}
 {% endif %}
 {% if include_keycloak %}
       APP__SECURITY__AUTH__ENABLED: "true"
@@ -129,7 +177,7 @@ services:
 {% endfor %}
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.{{ be.name }}.rule=Host(`app.localhost`) && PathPrefix(`/api/{{ be.name }}`)"
+      - "traefik.http.routers.{{ be.name }}.rule={{ frontend_host_rule }} && PathPrefix(`/api/{{ be.name }}`)"
       - "traefik.http.routers.{{ be.name }}.entrypoints=web"
       - "traefik.http.middlewares.{{ be.name }}-rewrite.replacepathregex.regex=^/api/{{ be.name }}/(.*)"
       - "traefik.http.middlewares.{{ be.name }}-rewrite.replacepathregex.replacement=/api/$$1"
@@ -142,7 +190,7 @@ services:
 {% if (database_mode != "none" and be.has_migrations) or include_keycloak or be.depends_on_services %}
     depends_on:
 {% if database_mode != "none" and be.has_migrations %}
-      {{ be.name }}-migrate:
+      {{ be.name }}-{{ "db-role" if be.db_app_role else "migrate" }}:
         condition: service_completed_successfully
 {% endif %}
 {% if include_keycloak %}
@@ -215,6 +263,29 @@ services:
 {% endif %}
     networks:
       - app-network
+{% for fe in extra_frontends %}
+
+  # ── Frontend {{ fe.name }} (nginx, served on {{ fe.host }}) ──
+  {{ fe.dns_name }}:
+    build:
+      context: ./apps/{{ fe.name }}
+      dockerfile: Dockerfile
+    volumes:
+      - ./apps/{{ fe.name }}/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.{{ fe.dns_name }}.rule=Host(`{{ fe.host }}`)"
+      - "traefik.http.routers.{{ fe.dns_name }}.entrypoints=web"
+      - "traefik.http.services.{{ fe.dns_name }}.loadbalancer.server.port=80"
+{% if backends %}
+    depends_on:
+{% for be in backends %}
+      - {{ be.name }}
+{% endfor %}
+{% endif %}
+    networks:
+      - app-network
+{% endfor %}
 {% endif %}
 
   # ── API Gateway ──
@@ -258,8 +329,8 @@ services:
       KC_DB_USERNAME: postgres
       KC_DB_PASSWORD: postgres
       KC_HEALTH_ENABLED: "true"
-      KEYCLOAK_ADMIN: admin
-      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
     volumes:
       - ./deploy/infra/keycloak-realm.json:/opt/keycloak/data/import/realm.json:ro
     depends_on:

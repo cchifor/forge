@@ -58,6 +58,371 @@ forge --config forge.yaml --yes
 The choice is persisted in the project's `forge.toml` (`[forge.frontend].layout`)
 so `forge --update` and harvest round-trips preserve it.
 
+## UI kits
+
+The Vue template renders its screens on one of two component libraries,
+chosen with `--ui-kit` (CLI), `frontend.ui_kit` (YAML) or the interactive
+prompt ([ADR-011](../architecture-decisions/ADR-011-ui-kit-option-for-the-vue-template.md)):
+
+- `shadcn` *(default)*: shadcn-vue on Radix Vue and Tailwind CSS 4, the kit the
+  template has always shipped.
+- `nuxt-ui`: [Nuxt UI 4](https://ui.nuxt.com) on Reka UI and Tailwind CSS 4,
+  adopted by its own model: its colour mode, a palette fixed per project in
+  the brand module `src/custom/theme/`, lucide icons bundled at build time.
+  Agent tooling comes with it ([agentic usage](agentic-usage.md#nuxt-ui-projects)).
+
+Svelte and Flutter keep their own kits. Each layout lists the kits its files
+render with, and forge refuses a combination it cannot render before writing
+anything:
+
+| Layout | `shadcn` | `nuxt-ui` |
+|--------|----------|-----------|
+| `sidebar` | yes | yes |
+| `topnav`, `tabbar`, `threepane`, `bento`, `docs` | yes | not yet |
+
+Under `nuxt-ui` the AI chat (`include_chat`) and the component features built
+on shadcn-vue are refused as well; the refusal names the Nuxt UI component to
+use instead where there is one. `--color-scheme` takes the template's eight
+schemes for both kits and, for `nuxt-ui`, any Tailwind CSS 4.3 palette name.
+
+## Application templates
+
+`frontend.app_template` chooses what a Vue app contains
+([ADR-015](../architecture-decisions/ADR-015-frontend-application-templates-layouts-and-menus.md)):
+
+- `crud-app` *(default)*: the sample application — a CRUD slice per backend
+  feature, home, profile, settings and sign-in pages, and the layouts above.
+- `app-shell` (`ui_kit: nuxt-ui` only): the boilerplate, a configurable shell
+  and no page of its own. The project declares its layouts and their menus,
+  its routing contracts, its authentication settings and the extras it wants;
+  forge renders them, and the project composes its own pages into the router
+  factory forge generates. Nothing is written under `src/features/`.
+
+```yaml
+frontend:
+  framework: vue
+  ui_kit: nuxt-ui
+  app_template: app-shell
+  include_auth: true
+  auth: { runtime: forge, session_dialog: builtin }   # runtime: forge | project
+  extras: []                       # home, profile, settings, health, confirm, list_helpers,
+                                   # forms, capabilities, event_stream, layout_helpers, msw,
+                                   # live_query (needs event_stream; never in crud-app)
+  routing:
+    landing: orders                # the route `/` opens; required
+    sign_in: builtin               # builtin, or a project route name
+    not_found: builtin
+    auth_stuck: builtin
+    forbidden: builtin
+  layouts:                         # the first is mounted at `/`, the others under `/<name>`
+    console:
+      shell: header-sidebar
+      placeholder: not-built       # a project route taking :item; without it such items are disabled
+      # landing: orders            # optional: this layout's start, in place of routing.landing
+      menus:
+        primary:                   # the sidebar
+          - items:
+              - { id: overview, label: Overview, icon: i-lucide-house, to: overview }
+              - id: sales
+                label: Sales
+                icon: i-lucide-shopping-cart
+                children:
+                  - { id: orders, label: Orders, to: orders }
+                  - { id: invoices, label: Invoices, badge: invoices }   # no destination: placeholder
+          - label: Settings        # a section's eyebrow label
+            items:
+              - { id: team, label: Team, icon: i-lucide-users }
+        account:
+          - items:
+              - { id: sign-out, label: Log out, icon: i-lucide-log-out, action: sign-out }
+        footer:
+          - items:
+              - { id: support, label: Support }
+```
+
+An item has at most one of `to` (a route name), `action` (an id the project
+passes to the router factory) and `children` (one level); ids are kebab-case and
+unique within a layout; `badge` names a key whose value the project supplies at
+runtime with `provideMenuBadges` (account-menu badges included). A route marks the
+item it belongs to with `meta.menu: <id>`; without it, the placeholder route marks
+the item its `:item` names, and any other route the item whose `to` it matches. The active item's parent is open, and follows navigation.
+A placeholder item opens the placeholder route with `{ item: <id> }` when that
+route takes `:item`, without params otherwise.
+
+The routing contracts: `/` always opens `landing` (the `home` extra sits at
+`/home`); `landing` may not be a system destination (the sign-in route, built in or
+not, the not-found, auth-stuck or forbidden route), nor `forbidden` the sign-in
+route, which would loop, and the guards never redirect a visit to the route it is
+on. A project route named as `not_found` also answers every unknown address, inside
+the layout and the parents it sits in, keeping the address (a `not_found` route
+that redirects sends them where it redirects). Every `meta.requiresRole` along the
+matched routes must hold, and the deepest route that sets `meta.requiresAuth`
+decides whether it needs a sign-in; a route with `meta.requiresRole` needs one,
+unless a deeper route says it needs none. The app mounts without waiting for the
+authentication contract to start; a sign-in that does not answer in time ends on
+`auth_stuck`, with the address it started from in `next`. The built-in page moves
+on to that address once the sign-in answers, and its "Try again" opens it afresh.
+The built-in pages follow a `redirect` or `next` query only to an address of the
+app itself.
+
+What forge writes, and who owns it:
+
+| Path under `apps/<name>/` | Ownership |
+|---|---|
+| `src/shared/application/` (contracts, the rendered configuration, the router factory, guards, menus, the forge auth adapter) | generated |
+| `src/shared/layouts/HeaderSidebarShell.vue` | generated |
+| `src/shared/system/` (the built-in sign-in, not-found, auth-stuck and forbidden pages) | generated |
+| `src/shared/pages/` (the `home`, `profile` and `settings` extras) | generated |
+| `src/shared/composables/useEventStream.ts`, `openEventStream.ts`, `eventStreamParser.ts` (the `event_stream` extra) | generated |
+| `src/shared/live/` (the `live_query` extra) | generated |
+| `src/app/main.ts`, `src/app/App.vue`, `src/app/auth.ts`, `src/app/router/index.ts` | scaffold |
+| the tests beside those modules, `tests/integration/application.test.ts`, `tests/e2e/application.spec.ts` | scaffold |
+
+Generated code never imports project code. The project composes once, in
+`src/app/router/index.ts`:
+
+```ts
+const router = createApplicationRouter({
+  auth,                                   // src/app/auth.ts: forge's runtime or the project's
+  routes: { console: consoleRoutes },     // the project's pages, per layout
+  publicRoutes: [signInRoute],            // outside every layout
+  layouts: { console: ConsoleLayout },    // a wrapper filling the shell's slots
+  actions: { 'sign-out': () => auth.signOut() },
+  activeLayouts: ['console'],             // default: every layout (choose by host, for example)
+})
+```
+
+The factory throws when a menu item, a placeholder or a routing contract names a
+route the composition does not contain, when a menu item names an action the
+project did not pass in `actions`, or when two routes share a name. With
+`auth.runtime: project`, forge emits no `useAuth`, no session-timeout composable
+and no forge auth adapter, and `src/app/auth.ts` is a starter to implement.
+`auth.session_dialog: builtin` mounts forge's session-timeout dialog, which only
+the generated auth stack has (`auth.mode: generate`, with Keycloak for its
+provider): asked for without it, the configuration is refused; left out, the app
+gets `project`. Forge writes its dialog (`src/features/auth/components/SessionTimeoutModal.vue`)
+only with `builtin`; with `project` the composable comes alone, and an update that
+switches to `project` takes the dialog back.
+
+`activeLayouts` mounts a subset of the layouts, one host's for example; the first
+one sits at `/`. The routing contracts are the app's, except `landing`: a layout
+may name its own, which `/` opens while that layout is the one at `/`, and which
+the guards, the built-in pages' "Back to start" and the shell's logo then use
+(`useApplicationRouting()` returns the contracts in force). A further layout's own
+landing opens at `/<layout>`. A host that mounts only a layout without the app's
+landing route needs one: the factory says so.
+
+```yaml
+layouts:
+  console: { menus: { … } }                    # vendors: / opens routing.landing
+  staff: { landing: staff-overview, menus: { … } }
+```
+
+```ts
+// One build, two hosts: staff.example.com mounts the staff area alone, at `/`.
+activeLayouts: location.hostname.startsWith('staff.') ? ['staff'] : ['console'],
+```
+
+Changing a menu or a route contract is a configuration change: edit the stack
+file and the recipe's `config.frontend`, then run `forge --update`.
+
+### Live queries: the `event_stream` and `live_query` extras
+
+`live_query` ([ADR-016](../architecture-decisions/ADR-016-a-live-query-extra-for-the-vue-template.md))
+lets a server's hints bring TanStack Query reads forward. It needs `event_stream`,
+whose transport it runs on, and `crud-app` never renders it. Both extras only add
+files: nothing generated imports them, and the project composes them.
+
+- **The transport** (`event_stream`). `useEventStream` keeps running on
+  `@microsoft/fetch-event-source` (three retries, 2, 5 and 10 s, then it stops)
+  unless an option asks for forge's own transport, `openEventStream`: unbounded
+  full-jitter reconnects (`reconnect`), `visibleOnly`, `idleTimeoutMs`, the line
+  and event bounds, or `headers` as a function called on every connect. That
+  transport checks the status and `Content-Type` before it parses anything,
+  honours `retry:`, `Retry-After` and `online`, and on a 401 or 403 backs off
+  without calling any session endpoint. Server floors are capped before adding
+  jitter, preserving spread at the ceiling: `retry:` waits at most twice the
+  policy cap (60 s by default); `Retry-After` waits at most 10 min plus that cap
+  (10 min 30 s by default, up to 20 min). Fixed-schedule added delays are capped
+  at 10 min too. While such a floor is pending, going back `online` or returning
+  to the tab keeps the jitter drawn above it. A `Retry-After` or `bye` wait,
+  which many tabs can get at once, is due at its floor plus the jitter it drew
+  above it; neither going back `online` nor returning to the tab connects before
+  then, even after the floor itself has ended. Once a `retry:` floor, the
+  stream's own, has ended, both may cut its jitter short. The idle watchdog also
+  bounds connection setup.
+  `clampStreamDelay` raises nonzero idle timeouts and `reconnect(0)` to 500 ms;
+  zero disables the idle watchdog, and `reconnect()` connects immediately.
+  On this transport, `lastEventId` follows id-only blocks and empty `id:` resets.
+- **The protocol**, version 1: SSE events whose `data` is JSON. `hello {v, topics,
+  heartbeat_s, rotate_in_s}` once the subscription is live, `hint {topic, ids?}`,
+  `status {topics}`, `gap {spread_ms}`, `bye {reason, retry_ms}`, and a keepalive
+  comment within `heartbeat_s`. Unknown events are ignored; a `hello` whose `v`
+  is another version stops the stream whatever its other fields, and the queries
+  keep polling. A `bye` waits its `retry_ms`, held to 500 ms–10 min, past the
+  30 s backoff cap, plus a random part up to the first backoff's ceiling,
+  `min(baseMs, capMs)` (1 s by default), so the tabs one `bye` reaches do not
+  reconnect together.
+- **The bridge.** A hint re-reads a query whose key starts with the scope, whose
+  `liveQuery` declaration lists the topic (and whose ids, if any, meet the hint's),
+  while one of its enabled observers polls in a visible tab: through that observer, as its
+  next poll would. In a hidden tab it is only marked stale, unless an observer
+  polls with `refetchIntervalInBackground`; without an enabled observer it is
+  only marked stale too. A query with no interval configured is left alone unless
+  it declares `reconcile: true`, which also re-reads it on `hello` and `gap` and
+  makes up hidden-tab reads on return, unless a read that started after the hint
+  (a focus refetch, say) already updated the data; a `setQueryData` write does
+  not count. Only enabled observers count.
+  If none polls, any enabled observer's configured closed gate holds the query,
+  reconciliation included. Another enabled observer with an open polling interval permits a
+  hint-driven read: it only brings forward that observer's next read (parity).
+  Literal `refetchInterval: false` counts as a configured closed gate, since
+  vue-query unwraps ref-based gates to false at the observer. The pattern
+  `refetchInterval: () => live ? false : n` (poll only when the stream is down)
+  therefore holds reconciliation while live, unless another enabled observer
+  polls. Store registrations watch the supplied live instance's scope hash and
+  re-register on changes, including `[]` resolving to a tenant; old pending
+  work is dropped and only the current scope can refresh the store. A consumer's
+  hint-driven reads are debounced (250 ms, at most 2 s) and at least 5 s apart,
+  and a read in flight is never cancelled.
+
+```ts
+// Where the signed-in shell mounts (a layout wrapper's setup, for one):
+import { createLive, useLiveRefresh } from '@/shared/live'
+
+const live = createLive({
+  url: '/api/live/v1/stream',
+  queryClient: useQueryClient(),
+  scope: () => (tenant.value ? ['app', tenant.value] : []),  // the keys hints may reach
+  headers: () => ({ 'X-Tenant': tenant.value ?? '' }),       // called on every connect
+  enabled: () => signedIn.value && tenant.value !== null,     // a change reconnects
+})
+
+// In a query factory: the query keeps its polling, `meta` keeps its other keys.
+useQuery(liveQuery({ queryKey, queryFn, refetchInterval: 60_000, meta: { suppressToast: true } },
+  { topics: ['orders'] }))
+
+// Register once, even before tenant resolves. This follows later tenant changes;
+// store.reload() must read the current tenant, just as the store's polling does.
+useLiveRefresh({ live, topics: ['orders'], refresh: () => store.reload(), polling: () => store.watching })
+
+// In a test (Vitest): frames take the real path, without a network.
+import { installFakeLive } from '@/shared/live/testing'
+const fake = installFakeLive()
+fake.hello(['orders']); fake.hint('orders', ['o-1'])
+```
+
+`useLiveStatus()` reports the stream's state and live topics, and `createLive`'s
+`onTelemetry` reports reconnects and reads by cause, for tests and telemetry; the
+generated application renders neither. The server half (authorization, tenancy,
+the source of the hints) is the project's: the protocol is the contract.
+
+### The `header-sidebar` shell
+
+The shell (`src/shared/layouts/HeaderSidebarShell.vue`) renders a full-width
+header, a collapsible sidebar with the primary menu, the page with a footer, a
+right-hand panel that docks beside the page on wide screens and slides over it on
+narrow ones, and the two edge toggles, from Nuxt UI's `UDashboardGroup`,
+`UDashboardSidebar`, `UNavigationMenu`, `UDashboardPanel` and `USlideover`. The
+project's wrapper fills its slots and sets its props; every prop and slot is
+optional, and without them the shell renders as described here.
+
+| Slot | Slot props | What it fills |
+|---|---|---|
+| `logo` | `collapsed`, `narrow`, `sidebarNarrow` | the header's start; the app's title, linking to `landing` |
+| `header` | `narrow`, `expanded`, `collapse`, `sidebarNarrow` | the header's centre; on a narrow header only once `expandHeader` runs, covering the header with a Close button, unless `header.close` is `false` (Escape closes it too, once no open layer in it, such as a search's results, takes the key; a right panel kept open with `asideSlideover.dismissible: false` is no such layer; an Escape another control consumed with `preventDefault()` closes nothing) |
+| `actions` | `narrow`, `expandHeader`, `account`, `sidebarNarrow`, `aside` | the header's end; the `account` menu |
+| default | | the page; `<RouterView />` |
+| `footer` | `items`, `footerClass` | under the page; the `footer` menu. A slot's content is rendered without an element around it: the slot draws its own `<footer :class="footerClass">`; the default content is the shell's own `footer` element. A slot that does not adopt `<footer :class="footerClass">` loses the page's `contentinfo` landmark, silently |
+| `aside` | `close`, `docked` | the right panel's content; no slot, no panel |
+| `aside-trigger` | `open`, `docked`, `toggle` | the shell's root, after the page, with an `aside`: a trigger of the project's own, which positions it (`fixed`, for example) |
+| `sidebar-toggle` | `collapsed`, `toggle` | the sidebar's edge toggle on wide screens, at the page's start (a zero-width layer after the page in the DOM, so the keyboard reaches it last, after the page; its focus order differs from its visual position on purpose) |
+| `aside-toggle` | `collapsed`, `toggle` | the right panel's edge toggle while it docks, at the page's end, likewise; the default shows `asideBadge` |
+
+`narrow` is the header's state, `sidebarNarrow` the sidebar's; `aside` is
+`{ open, docked, toggle }`: docked or not, whether the panel is open, and the
+toggle the edge toggle and the header's "Show panel" button use.
+
+| Prop | Default | Effect |
+|---|---|---|
+| `layout` | (required) | the layout whose menus the shell renders |
+| `asideBadge` | none | a badge on the right panel's default edge toggle while the panel is collapsed |
+| `sidebar` | `{}` | `UDashboardSidebar` props over the shell's own (`collapsible`, `collapsedSize: 3.5`, `defaultSize: 16`, `minSize: 12`, `maxSize: 22`, in rem): sizes, `resizable`, `collapsible: false` (no edge toggle, never collapsed on a wide screen), the narrow screen's `mode`, `menu` and `toggle`, `ui`. Nuxt UI keeps a sidebar at least 4 rem wide (`min-w-16`); the shell's root takes `min-w-14` for its 3.5 rem, so a `collapsedSize` below 3.5 needs a smaller `min-w-*` in `ui.root` |
+| `aside` | `{}` | the docked panel's props over the shell's own (`defaultSize: 22`, `minSize: 16`, `maxSize: 32`, `resizable: true`): sizes, `resizable`, `class`, `ui` |
+| `menu` | `{}` | `UNavigationMenu` props of the primary menu over the shell's own (`tooltip`, `popover`): `type: 'single'` keeps one sub-menu open, `color`, `variant`, `highlight`, `ui` |
+| `foldedSubmenu` | `{ mode: 'popover' }` | a sub-menu of the folded sidebar (and of a narrow screen's icons): `popover` opens it beside its parent (Nuxt UI's); `inline` lists its items after their parent, which opens and shuts them (`aria-expanded`, the same open sub-menus as the open sidebar's); a shut sub-menu's rows keep their place at no height and `invisible`, so `ui` (Nuxt UI's item slots, with `first` and `last` for the first and last row's `item`) can slide them; `markActiveParent: true` (inline only, off by default) marks a shut parent `active` while one of its children is the current page, so the folded sidebar shows the location |
+| `breakpoints` | 1024 px each | `{ sidebar, aside, header }`: where each region turns narrow, as the pixels from which it is wide or a media query that matches while it is |
+| `narrowSidebar` | `'menu'` | the sidebar below its breakpoint: `'menu'` hides it behind the header's menu button and opens it over the page (Nuxt UI's menu, with its own close button); `'collapsed'` keeps it, collapsed to icons, with no menu button, and leaves the user's wide-screen choice as it was |
+| `asideButton` | `true` | the header's "Show panel" button while the panel slides over the page; off when the project renders its own trigger |
+| `asideSlideover` | `{}` | `USlideover` props for the panel on narrow screens over the shell's own (`title: 'Panel'`): `overlay: false` and `modal: false` slide it over a page that stays usable, `dismissible: false` keeps it open on Escape and an outside click, `transition`, `title`, `portal`, `ui` |
+| `page` | `{}` | `{ main, footer }`: classes for the page's `main` and its `footer` in place of the shell's own (`flex-1 p-4 sm:p-6`; `border-t border-default px-4 py-3 sm:px-6`), so a project draws its own padding and the footer's line and spacing; a project's `main` classes replace the growth too (`flex-1` holds the footer at the bottom of a short page; leave it out for a footer that follows the content; a project that passed `page.main` before and wants the old layout adds `flex-1`). The scrolling column is `data-shell="page"`, `relative` |
+| `header` | `{}` | `{ spacing, actions, close }`: `close: false` drops the Close button beside an opened narrow header, for content that draws its own; classes for the header's spacing and its actions' gap in place of the shell's own (`gap-3 px-4`; `gap-2`), so a project sets its own sides and the space between the logo, the centre and the actions; both keep their flex row |
+
+Folded, the docked panel keeps its place at no width (`data-folded="true"`, `w-0`
+on its root) instead of leaving the page: its content stays, out of reach
+(`inert`), its line and resize handle go, and a project can animate the fold in its
+own CSS, a `transition` on the panel's width through `aside.ui.root`, for example.
+The sidebar's collapse is a width change too. The shell folds the panel itself,
+not with Nuxt UI's collapse: `UDashboardSidebarCollapse` collapses every
+collapsible `UDashboardSidebar` of the app through a global hook, and so folds the
+sidebar only.
+
+A `ui` object merges per Nuxt UI slot: the shell's classes come first and the
+project's after them, so tailwind-merge lets the project's win; a project's
+function (Nuxt UI's `(defaults) => classes` form) receives Nuxt UI's defaults with
+the shell's classes, and its result stands. The shell's own
+classes make Nuxt UI's `lg` breakpoint follow `breakpoints`, keep the collapsed
+menu's labels for assistive technology (`inline sr-only`, where Nuxt UI hides
+them), and draw the line between the page and the docked panel inside the
+panel's width, so the page column is the browser's width less the sidebar and
+the panel. The docked panel is a right-hand `UDashboardSidebar`: its resize
+handle sits on its inner edge and drags towards the page. Its own
+`UDashboardGroup` (rendering no box) keeps it out of the group's sidebar state,
+which `UDashboardSidebarCollapse` and `UDashboardSidebarToggle` read. `page`'s
+and `header`'s classes replace the shell's instead: `main`, `footer` and the
+header are plain elements, which no tailwind-merge resolves.
+
+Menu badges are run-time values: an item's `badge` names a key, and the wrapper
+supplies the values with `provideMenuBadges`, a ref it may change at any time.
+A wrapper passing the shell's props:
+
+```vue
+<script setup lang="ts">
+import { ref } from 'vue'
+import HeaderSidebarShell from '@/shared/layouts/HeaderSidebarShell.vue'
+import { provideMenuBadges } from '@/shared/application/menus'
+import ChatPanel from './ChatPanel.vue'
+
+// The values of the badge keys the menus name; a live count updates the item.
+const badges = ref({ invoices: 3 })
+provideMenuBadges(badges)
+</script>
+
+<template>
+  <HeaderSidebarShell
+    layout="console"
+    :sidebar="{ defaultSize: 15, collapsedSize: 4 }"
+    :aside="{ defaultSize: 24, resizable: false }"
+    :menu="{ type: 'single' }"
+    :breakpoints="{ sidebar: 768, aside: 1280 }"
+    narrow-sidebar="collapsed"
+    :aside-button="false"
+  >
+    <template #aside="{ close, docked }">
+      <ChatPanel :docked="docked" @close="close()" />
+    </template>
+    <template #aside-trigger="{ open, toggle }">
+      <UButton
+        class="fixed right-4 bottom-4 z-30 rounded-full"
+        icon="i-lucide-message-circle"
+        :aria-label="open ? 'Close the chat' : 'Open the chat'"
+        @click="toggle()"
+      />
+    </template>
+  </HeaderSidebarShell>
+</template>
+```
+
 ## Architecture
 
 Two orthogonal concerns:
@@ -82,9 +447,9 @@ was validated byte-identical to a single render. `sidebar` is self-contained
 (single render) and needs no overlay.
 
 `frontend_layout` is threaded through `variable_mapper → answers.json →
-post_generate`, so the chat-off MainLayout replacement applies only to
-`sidebar`; other layouts gate their chat with `{% if include_chat %}` and
-degrade cleanly when chat is disabled.
+post_generate`. The base renders the `sidebar` shell's chat-off and per-kit
+variants from Copier conditional file names; other layouts gate their chat
+with `{% if include_chat %}` and degrade cleanly when chat is disabled.
 
 ## Adding a layout
 
@@ -99,6 +464,7 @@ Adding a layout is a **drop-in** — no changes to `generator.py`:
    template_dir = "layouts/vue/<slug>"   # relative to forge/templates
    base = "apps/vue-frontend-template"    # "" for a self-contained variant
    supported = true
+   ui_kits = ["shadcn"]                   # the Vue UI kits its files render with
    ```
 2. Add the thin overlay under `template_dir/template/` — at minimum
    `src/shared/layouts/MainLayout.vue.jinja` composing base components, plus any
@@ -115,10 +481,11 @@ The layout is auto-discovered on the next run; `forge --frontend <fw> --layout
 
 ```python
 def register(api):
-    api.require_sdk(">=1.3")
+    api.require_sdk(">=1.6")
     api.add_frontend_layout(
         "vue", "mylayout", "/abs/path/to/template", "My Layout",
         base_template_dir="apps/vue-frontend-template",
+        ui_kits=("shadcn",),  # SDK 1.6; the default
     )
 ```
 

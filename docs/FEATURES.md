@@ -321,7 +321,7 @@ ENDPOINTS: none — ambient context via service.observability.correlation
 
 ### `observability.error_envelope`
 
-**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** node, python, rust
+**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** go, node, python, rust
 
 _RFC-007 error envelope serialised via a swappable port (default on)._
 
@@ -340,7 +340,7 @@ existing strip mechanism (follow-up — until the strip lands, ``False``
 is equivalent to ``True`` minus the port adapter on Python; a node /
 rust strip pass is pending).
 
-BACKENDS: python, node, rust
+BACKENDS: python, node, rust, go
 PORT: ``ErrorPort.serialize(exc) -> {error: {code, message, type, context, correlation_id}}``
 
 **Enables fragments:**
@@ -348,7 +348,7 @@ PORT: ``ErrorPort.serialize(exc) -> {error: {code, message, type, context, corre
 
 ### `observability.health`
 
-**Type:** `bool` · **Default:** `false` · **Stability:** `beta` · **Backends:** node, python, rust
+**Type:** `bool` · **Default:** `false` · **Stability:** `beta` · **Backends:** go, node, python, rust
 
 _/health aggregates Postgres + Redis + Keycloak readiness._
 
@@ -358,7 +358,7 @@ reachability. Each dependency reports individually so an orchestrator
 (Kubernetes readiness gate, load balancer) sees which specific
 downstream is down rather than an opaque 503.
 
-BACKENDS: python, node, rust
+BACKENDS: python, node, rust, go
 ENDPOINTS: /health (replaces the shallow default)
 REQUIRES: REDIS_URL, KEYCLOAK_HEALTH_URL.
 
@@ -390,42 +390,52 @@ DEPENDENCY: none (stdlib + forge_core correlation).
 
 ### `observability.otel`
 
-**Type:** `bool` · **Default:** `false` · **Stability:** `stable` · **Backends:** node, python, rust
+**Type:** `bool` · **Default:** `false` · **Stability:** `stable` · **Backends:** go, node, python, rust
 
 _OpenTelemetry traces + metrics via OTLP exporter (agent.run, tool.call spans)._
 
-OpenTelemetry traces (plus Python RED metrics) exported over OTLP, gated on
-``OTEL_EXPORTER_OTLP_ENDPOINT`` (unset = a clean no-op: no exporter is wired
-and the service runs without a collector). Python emits ``app/core/otel.py``
-(FastAPI + HTTPX instrumentation + a ``MeterProvider`` for RED metrics, gRPC
-OTLP exporter); Node emits ``src/lib/otel.ts`` (NodeSDK +
-``@opentelemetry/auto-instrumentations-node``, gRPC OTLP exporter); Rust emits
-``src/otel.rs`` (a ``tracing-opentelemetry`` layer exporting over OTLP
-HTTP/protobuf). Spans of interest for agentic workloads: ``agent.run`` (per
-agent invocation), ``tool.call`` (per tool invocation).
+OpenTelemetry traces (plus Python and Go RED metrics) exported over OTLP,
+gated on ``OTEL_EXPORTER_OTLP_ENDPOINT`` (unset = a clean no-op: no exporter
+is wired and the service runs without a collector). Python emits
+``app/core/otel.py`` (FastAPI + HTTPX instrumentation + a ``MeterProvider``
+for RED metrics, gRPC OTLP exporter); Node emits ``src/lib/otel.ts`` (NodeSDK
++ ``@opentelemetry/auto-instrumentations-node``, gRPC OTLP exporter); Rust
+emits ``src/otel.rs`` (a ``tracing-opentelemetry`` layer exporting over OTLP
+HTTP/protobuf); Go emits ``internal/otel`` (otelhttp server spans named by
+chi route, plus a ``MeterProvider`` with Go runtime metrics, OTLP/HTTP
+exporters). Spans of interest for agentic workloads: ``agent.run`` (per agent
+invocation), ``tool.call`` (per tool invocation).
 
-BACKENDS: python, node, rust
-DEPENDENCIES: python — opentelemetry-api / sdk / exporter-otlp / instrumentation-fastapi / instrumentation-httpx; node — @opentelemetry/sdk-node / exporter-trace-otlp-grpc / auto-instrumentations-node; rust — opentelemetry / opentelemetry_sdk / opentelemetry-otlp / tracing-opentelemetry
-ENV: OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_SERVICE_NAME (Python also reads OTEL_RESOURCE_ATTRIBUTES).
+RED metrics (Python and Go, pushed over OTLP; no ``/metrics`` scrape
+endpoint): ``http.server.request.count`` and ``http.server.request.duration``
+(histogram, ms) by ``http.method`` / ``http.route`` / ``http.status_code``,
+plus the ``http.server.active_requests`` gauge. Go labels ``http.route`` with
+the chi route pattern, folds non-standard methods into ``_OTHER`` and keeps
+otelhttp's own server metrics off, so these are its only HTTP metrics.
+
+BACKENDS: python, node, rust, go
+DEPENDENCIES: python — opentelemetry-api / sdk / exporter-otlp / instrumentation-fastapi / instrumentation-httpx; node — @opentelemetry/sdk-node / exporter-trace-otlp-grpc / auto-instrumentations-node; rust — opentelemetry / opentelemetry_sdk / opentelemetry-otlp / tracing-opentelemetry; go — go.opentelemetry.io/otel / sdk / sdk/metric / otlptracehttp / otlpmetrichttp / otelhttp / contrib runtime
+ENV: OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_SERVICE_NAME (Python also reads OTEL_RESOURCE_ATTRIBUTES; Go and Python honour OTEL_METRIC_EXPORT_INTERVAL).
 
 **Enables fragments:**
 - on `true` → `observability_otel`, `observability_metrics_middleware`
 
 ### `observability.tracing`
 
-**Type:** `bool` · **Default:** `false` · **Stability:** `stable` · **Backends:** node, python, rust
+**Type:** `bool` · **Default:** `false` · **Stability:** `stable` · **Backends:** go, node, python, rust
 
 _Distributed tracing -- Logfire / OTel SDK / OTLP gRPC._
 
 Distributed tracing + structured logs wired out of the box. Python uses
 Logfire (which exports OTLP under the hood); Node uses @opentelemetry
 auto-instrumentations for HTTP / DB / Fastify spans; Rust uses
-tracing-opentelemetry + OTLP gRPC. All three honour the same OTel
+tracing-opentelemetry + OTLP gRPC; Go uses otelhttp + OTLP/HTTP and adds
+trace_id/span_id to slog records. All four honour the same OTel
 semantic-convention service name so your tracing backend (Jaeger,
 Tempo, Honeycomb, Datadog APM, Logfire) sees one service-map across
 languages.
 
-BACKENDS: python, node, rust
+BACKENDS: python, node, rust, go
 REQUIRES: OTEL_EXPORTER_OTLP_ENDPOINT (or LOGFIRE_TOKEN on Python).
 
 **Enables fragments:**
@@ -433,16 +443,22 @@ REQUIRES: OTEL_EXPORTER_OTLP_ENDPOINT (or LOGFIRE_TOKEN on Python).
 
 ### `security.sbom`
 
-**Type:** `bool` · **Default:** `false` · **Stability:** `stable` · **Backends:** python
+**Type:** `bool` · **Default:** `false` · **Stability:** `stable` · **Backends:** go, python
 
-_GitHub Actions workflow emitting a CycloneDX SBOM + pip-audit report._
+_GitHub Actions workflow emitting a CycloneDX SBOM + vulnerability report per service._
 
-Adds ``.github/workflows/sbom.yml`` that generates a CycloneDX SBOM on
-every push and runs pip-audit weekly. Artifacts are uploaded so SBOM
-attestation and vulnerability disclosure happens as part of normal CI.
+Adds ``.github/workflows/sbom.yml`` at the repository root. On every push,
+pull request and weekly, it writes a CycloneDX SBOM and a vulnerability
+report for each Python service (cyclonedx-py + pip-audit over the locked
+environment) and each Go service (cyclonedx-gomod + govulncheck, on the Go
+release its go.mod names), and uploads them as the ``sbom-python`` and
+``sbom-go-<service>`` artifacts. A failed sync, SBOM or audit is a warning
+annotation, never a failed run; the generated CI's own audit steps gate the
+build.
 
-BACKENDS: python
-DEPENDENCY: none runtime; CI installs cyclonedx-bom + pip-audit.
+BACKENDS: python, go
+DEPENDENCY: none runtime; CI runs cyclonedx-bom, pip-audit, cyclonedx-gomod
+and govulncheck.
 
 **Enables fragments:**
 - on `true` → `security_sbom`
@@ -453,17 +469,23 @@ _Protection + stability middleware that every production service needs._
 
 ### `middleware.pii_redaction`
 
-**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** python
+**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** go, python
 
 _Logging filter that scrubs emails / tokens / API keys._
 
 A logging.Filter attached at startup that scrubs emails, bearer tokens,
 common API-key shapes (sk-*, sk-ant-*, AIza*, hf_*), and
 password=/api_key= value pairs from every log record before handlers
-run. Helps satisfy GDPR / SOC2 log-hygiene requirements without
+run. Go redacts every logger the service builds (server, worker,
+migrate) and is stricter: it also scrubs URL credentials, raw JWTs,
+Authorization values and *_token= / *_secret= / *_password= pairs
+(JSON-quoted too), and masks any value whose key ends in password,
+secret, token, api_key, private_key, authorization, cookie or
+credentials, including inside maps, structs and http.Header values.
+Helps satisfy GDPR / SOC2 log-hygiene requirements without
 per-call-site discipline.
 
-BACKENDS: python
+BACKENDS: python, go
 ENDPOINTS: none — applies to logger output globally.
 
 **Enables fragments:**
@@ -471,17 +493,17 @@ ENDPOINTS: none — applies to logger output globally.
 
 ### `middleware.rate_limit`
 
-**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** node, python, rust
+**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** go, node, python, rust
 
 _Token-bucket limiter keyed by tenant or IP._
 
 Token-bucket rate limiter, keyed by tenant when authenticated or by
 client IP otherwise. Protects downstream services from hot callers and
-smooths burst traffic. Ships three first-class implementations with
+smooths burst traffic. Ships four first-class implementations with
 matching knobs — Python (in-memory), Node (@fastify/rate-limit), Rust
-(Axum tower layer).
+(Axum tower layer), Go (net/http middleware, in-memory).
 
-BACKENDS: python, node, rust
+BACKENDS: python, node, rust, go
 ENDPOINTS: returns 429 on limit breach; /health and /metrics skipped.
 REQUIRES: nothing by default; set REDIS_URL to share state across replicas.
 
@@ -490,26 +512,31 @@ REQUIRES: nothing by default; set REDIS_URL to share state across replicas.
 
 ### `middleware.response_cache`
 
-**Type:** `bool` · **Default:** `false` · **Stability:** `beta` · **Backends:** node, python
+**Type:** `bool` · **Default:** `false` · **Stability:** `beta` · **Backends:** go, node, python
 
 _Opt-in HTTP response caching (Redis or in-memory)._
 
 Wires a cache backend at startup so route handlers can decorate
 themselves for server-side response caching. Python uses fastapi-cache2
 with a Redis backend (falls back to in-memory if RESPONSE_CACHE_URL
-isn't set); Node uses @fastify/caching. No blanket behavior change —
-handlers opt in per-endpoint.
+isn't set); Node uses @fastify/caching; Go ships a net/http middleware
+with the same Redis / in-memory selection, keyed per tenant, subject,
+actor, scopes and roles, where an unreachable Redis means fast misses.
+No blanket behavior change — handlers opt in per-endpoint.
 
-BACKENDS: python, node
-ENDPOINTS: none — decorate existing routes with @cache(expire=N).
+BACKENDS: python, node, go
+ENDPOINTS: none — decorate existing routes with @cache(expire=N)
+(Go: wrap them with middleware.CacheResponse(ttl, namespace), inside
+the auth middleware).
 REQUIRES: RESPONSE_CACHE_URL pointing at Redis (recommended for prod).
+Go keys start with RESPONSE_CACHE_PREFIX, default "<service>:cache".
 
 **Enables fragments:**
 - on `true` → `response_cache`
 
 ### `middleware.security_headers`
 
-**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** node, python, rust
+**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** go, node, python, rust
 
 _CSP + XFO + HSTS + Referrer-Policy + Permissions-Policy._
 
@@ -518,7 +545,7 @@ X-Content-Type-Options, Referrer-Policy, Permissions-Policy, and HSTS
 on HTTPS responses) to every request. Turning this off is a deliberate
 choice for intentionally-insecure demos.
 
-BACKENDS: python, node, rust
+BACKENDS: python, node, rust, go
 ENDPOINTS: none — middleware decorates every response.
 
 **Enables fragments:**
@@ -526,7 +553,7 @@ ENDPOINTS: none — middleware decorates every response.
 
 ### `reliability.cache`
 
-**Type:** `enum` · **Default:** `none` · **Stability:** `stable` · **Backends:** node, python, rust
+**Type:** `enum` · **Default:** `none` · **Stability:** `stable` · **Backends:** go, node, python, rust
 
 **Allowed values:** `none`, `memory`, `redis`
 
@@ -544,13 +571,13 @@ shape via fastapi-cache2).
   defaults to db=3 so cache eviction doesn't clobber queue keysets.
 - ``none``: cache port + adapters stripped from the build.
 
-Tier-1 across Python, Node, and Rust — the contract is identical on
-all three backends.
+Tier-1 across Python, Node, Rust and Go — the contract is identical on
+every backend.
 
 OPTIONS: none | memory | redis
-BACKENDS: python, node, rust
+BACKENDS: python, node, rust, go
 DEPENDENCY: redis-py (python+redis), ioredis (node+redis), redis crate
-    (rust+redis); none for ``memory``.
+    (rust+redis), go-redis/v9 (go+redis); none for ``memory``.
 ENV: CACHE_REDIS_URL (redis), CACHE_MEMORY_MAX_ENTRIES (memory).
 
 **Enables fragments:**
@@ -559,7 +586,7 @@ ENV: CACHE_REDIS_URL (redis), CACHE_MEMORY_MAX_ENTRIES (memory).
 
 ### `reliability.circuit_breaker`
 
-**Type:** `bool` · **Default:** `false` · **Stability:** `stable` · **Backends:** node, python, rust
+**Type:** `bool` · **Default:** `false` · **Stability:** `stable` · **Backends:** go, node, python, rust
 
 _Circuit breaker for outbound HTTP calls (LLM, vector store, auth)._
 
@@ -567,16 +594,18 @@ Emits ``app/core/circuit_breaker.py`` backed by the purgatory library.
 Wraps downstream dependencies so a flaky provider doesn't cascade
 failures into every request.
 
-BACKENDS: python
-DEPENDENCY: purgatory>=3.0.0
-TUNABLE VIA ENV: CIRCUIT_BREAKER_THRESHOLD, CIRCUIT_BREAKER_RESET_TIMEOUT.
+Go emits ``internal/circuitbreaker`` (standard library only).
+
+BACKENDS: python, node, rust, go
+DEPENDENCY: purgatory>=3.0.0 (python), opossum (node)
+TUNABLE VIA ENV: CIRCUIT_BREAKER_THRESHOLD, CIRCUIT_BREAKER_RESET_TIMEOUT (python, rust, go).
 
 **Enables fragments:**
 - on `true` → `reliability_circuit_breaker`
 
 ### `reliability.connection_pool`
 
-**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** node, python, rust
+**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** go, node, python, rust
 
 _Sane SQLAlchemy async pool defaults (size=20, overflow=10, pre_ping, recycle=30m)._
 
@@ -585,16 +614,22 @@ settings and env-var overrides. Without this fragment, generated
 projects run on SQLAlchemy's default pool_size=5, which saturates under
 moderate burst traffic and produces mysterious 99p tail latency.
 
-BACKENDS: python
+Go applies ``internal/db/pool_tuning.go`` to every ``db.NewPool`` pool
+(max=db.pool_max unless PGX_MAX_CONNECTIONS is set, min=2, connect timeout
+10s, idle timeout 10m).
+
+BACKENDS: python, node, rust, go
 TUNABLE VIA ENV: SQLALCHEMY_POOL_SIZE, SQLALCHEMY_MAX_OVERFLOW,
-SQLALCHEMY_POOL_PRE_PING, SQLALCHEMY_POOL_RECYCLE.
+SQLALCHEMY_POOL_PRE_PING, SQLALCHEMY_POOL_RECYCLE (python);
+PGX_MAX_CONNECTIONS, PGX_MIN_CONNECTIONS, PGX_CONNECT_TIMEOUT_SECS,
+PGX_IDLE_TIMEOUT_SECS (go).
 
 **Enables fragments:**
 - on `true` → `reliability_connection_pool`
 
 ### `reliability.service_client`
 
-**Type:** `bool` · **Default:** `false` · **Stability:** `stable` · **Backends:** python
+**Type:** `bool` · **Default:** `false` · **Stability:** `stable` · **Backends:** go, python
 
 _Resilient async S2S HTTP base client (retry + circuit breaker + OAuth2)._
 
@@ -608,8 +643,22 @@ Self-contained (bundles its own lightweight breaker, no extra dependency) and
 distinct from ``reliability.circuit_breaker`` (a purgatory registry for
 wrapping arbitrary calls).
 
-BACKENDS: python
-DEPENDENCY: none (httpx already present).
+Go emits ``internal/clients`` (``clients.New(clients.Config{...})``): the same
+backoff, error type, client-credentials token source and propagated headers
+(``X-Request-Id``, ``x-customer-id``, ``x-user-id``, ``x-tenant-slug``), with
+stricter defaults: it retries only idempotent requests (GET, HEAD, OPTIONS,
+PUT, DELETE, or any request with an ``Idempotency-Key`` header) after a 5xx,
+a 429 (honouring ``Retry-After``), a failed connection or a timeout; it
+follows no redirects, requires paths starting with ``/`` and caps decoded
+responses at 16 MiB. Instead of bundling a breaker it uses the generated
+``internal/circuitbreaker`` when ``reliability.circuit_breaker`` is on (no
+breaker otherwise, or pass your own), counting only 5xx responses, failed
+connections and timeouts; with ``auth.mode=generate`` it adds
+``clients.PlatformAuth(s2s)``, a tenant-scoped token source over the
+platform-auth-go ``S2SClient``.
+
+BACKENDS: python, go
+DEPENDENCY: none (httpx already present; Go uses the standard library).
 
 **Enables fragments:**
 - on `true` → `reliability_service_client`
@@ -638,17 +687,18 @@ REQUIRES: rag.backend ≠ none + async.task_queue = true.
 
 ### `async.task_queue`
 
-**Type:** `bool` · **Default:** `false` · **Stability:** `beta` · **Backends:** node, python, rust
+**Type:** `bool` · **Default:** `false` · **Stability:** `beta` · **Backends:** go, node, python, rust
 
-_Redis-backed job queue (Taskiq / BullMQ / Apalis)._
+_Redis-backed job queue (Taskiq / BullMQ / Apalis / asynq)._
 
 A Redis-backed job queue + example task + worker binary. Define jobs as
 regular async functions, enqueue them from request handlers, process
 them out-of-process in a dedicated worker container. Ships with Taskiq
-(Python), BullMQ + ioredis (Node), and Apalis (Rust) — three different
-ecosystems with the same env-var convention (TASKIQ_BROKER_URL).
+(Python), BullMQ + ioredis (Node), Apalis (Rust) and asynq (Go, with a
+``cmd/worker`` binary) — four ecosystems with the same env-var convention
+(TASKIQ_BROKER_URL).
 
-BACKENDS: python, node, rust
+BACKENDS: python, node, rust, go
 REQUIRES: TASKIQ_BROKER_URL → Redis.
 
 **Enables fragments:**
@@ -702,9 +752,9 @@ BACKENDS: python
 
 ### `queue.backend`
 
-**Type:** `enum` · **Default:** `none` · **Stability:** `stable` · **Backends:** node, python, rust
+**Type:** `enum` · **Default:** `none` · **Stability:** `stable` · **Backends:** go, node, python, rust
 
-**Allowed values:** `none`, `redis`, `sqs`, `bullmq`, `apalis`
+**Allowed values:** `none`, `redis`, `sqs`, `bullmq`, `apalis`, `asynq`
 
 _Background-work queue — selects the QueuePort adapter (per RFC-012)._
 
@@ -716,6 +766,7 @@ per-language mapping:
 - ``redis`` / ``sqs``: Python adapters (Taskiq broker, AWS SQS).
 - ``bullmq``: Node adapter (BullMQ + ioredis).
 - ``apalis``: Rust adapter (Apalis + Redis).
+- ``asynq``: Go adapter (asynq + Redis).
 
 In a polyglot project, the resolver targets the adapter only at the
 backend language whose ecosystem it belongs to. Other backends in
@@ -723,10 +774,10 @@ the same project receive the port (typing only, no concrete adapter)
 unless paired with their own queue.backend value via per-language
 overrides (future work; see RFC-012 §"Drawbacks").
 
-OPTIONS: none | redis | sqs | bullmq | apalis
-BACKENDS: python (redis, sqs), node (bullmq), rust (apalis)
+OPTIONS: none | redis | sqs | bullmq | apalis | asynq
+BACKENDS: python (redis, sqs), node (bullmq), rust (apalis), go (asynq)
 DEPENDENCY: redis-py (redis), aioboto3 (sqs), bullmq+ioredis
-    (bullmq), apalis+apalis-redis (apalis)
+    (bullmq), apalis+apalis-redis (apalis), hibiken/asynq (asynq)
 ENV: REDIS_URL / AWS_REGION / TASKIQ_BROKER_URL
 
 **Enables fragments:**
@@ -734,6 +785,7 @@ ENV: REDIS_URL / AWS_REGION / TASKIQ_BROKER_URL
 - on `sqs` → `queue_port`, `queue_sqs`
 - on `bullmq` → `queue_port`, `queue_bullmq`
 - on `apalis` → `queue_port`, `queue_apalis`
+- on `asynq` → `queue_port`, `queue_asynq`
 
 ### `streaming.sse`
 
@@ -860,7 +912,7 @@ REQUIRES: migration 0002 applied (``alembic upgrade head``).
 
 ### `llm.provider`
 
-**Type:** `enum` · **Default:** `none` · **Stability:** `stable` · **Backends:** node, python, rust
+**Type:** `enum` · **Default:** `none` · **Stability:** `stable` · **Backends:** go, node, python, rust
 
 **Allowed values:** `none`, `openai`, `anthropic`, `ollama`, `bedrock`
 
@@ -875,7 +927,7 @@ by changing one env var — no regeneration.
 
 OPTIONS: none | openai | anthropic | ollama | bedrock
 BACKENDS:
-  - openai     python, node, rust    (Pillar D.2 — tier-1, three built-ins)
+  - openai     python, node, rust, go (Pillar D.2 — tier-1, every built-in)
   - anthropic  python                (Python-only — Anthropic SDK ecosystem)
   - ollama     python                (Python-only — ollama-python is the canonical client)
   - bedrock    python                (Python-only — aioboto3)
@@ -884,11 +936,11 @@ Selecting ``anthropic`` / ``ollama`` / ``bedrock`` on a project with no
 Python backend is REJECTED at config time: the adapter is Python-only, so
 the service would otherwise start with the abstract ``llm_port`` wired to
 no adapter and fail at the first call. Add a Python backend, pick
-``openai`` (works on all three), or install a plugin-provided adapter
+``openai`` (works on every built-in backend), or install a plugin-provided adapter
 (Featured Plugin tier — see ``docs/known-issues.md``).
 
 DEPENDENCY: provider-specific SDK (openai / @ai-sdk/openai / async-openai
-            / anthropic / ollama / aioboto3)
+            / openai-go / anthropic / ollama / aioboto3)
 ENV: provider-specific API keys (OPENAI_API_KEY, ANTHROPIC_API_KEY, etc.)
 
 **Enables fragments:**
@@ -1068,9 +1120,74 @@ verified scopes. Services must enforce those scopes and resource ownership.
 Generated Compose sets API_KEYS_ENABLED; other deployments must set it explicitly.
 Keys are disabled by default, including their management routes.
 
+### `auth.keycloak_self_registration`
+
+**Type:** `enum` · **Default:** `off` · **Stability:** `stable` · **Backends:** —
+
+**Allowed values:** `off`, `own_organization`, `default_tenant`
+
+_Whether users can sign themselves up, and which tenant they get._
+
+Self-registration through the realm's registration form.
+
+- ``off`` (default): the realm does not offer registration. Users are created
+  by an administrator (or an identity provider) with their tenant: added to an
+  organization, or given the ``tenant_id`` attribute. A user without a tenant
+  is refused at sign-in and their Keycloak session is ended.
+- ``own_organization`` (``auth.keycloak_tenant_source=organization``): the
+  realm offers registration. On the first sign-in of a user in no
+  organization the Gatekeeper creates an organization with that user as its
+  only member, through the Keycloak Admin API, and signs them in to it, so
+  every sign-up starts its own tenant. Only a verified email gets an
+  organization (it is named after it): the realm turns on ``verifyEmail``,
+  so configure its SMTP server. The Gatekeeper's service account is granted
+  ``manage-realm`` for this, a realm-wide administration role: whoever holds
+  the Gatekeeper's client secret can also change the realm's authentication
+  flows, password policy, identity providers and SMTP settings, so keep that
+  secret as you would a realm administrator's password. Nothing limits how
+  many sign-ups (organizations) are created: consider a captcha or rate
+  limit on the registration form.
+- ``default_tenant`` (``auth.keycloak_tenant_source=user_attribute``): the
+  realm offers registration, and a user without a ``tenant_id`` attribute is
+  given the default tenant at their first sign-in. Every self-registered user
+  shares that tenant and its data: only for a single-tenant application.
+
+Sets the Gatekeeper's ``SELF_REGISTRATION`` and the realm's
+``registrationAllowed`` and ``verifyEmail``.
+
+### `auth.keycloak_tenant_source`
+
+**Type:** `enum` · **Default:** `organization` · **Stability:** `stable` · **Backends:** —
+
+**Allowed values:** `organization`, `user_attribute`
+
+_Where the Gatekeeper takes each user's tenant from in Keycloak._
+
+How the Gatekeeper decides which tenant a signed-in user belongs to. The
+tenant becomes the ``https://forge/tenant_id`` claim of the internal token,
+which the services isolate data by.
+
+- ``organization`` (default): Keycloak Organizations (Keycloak 26+). The realm
+  enables organizations and seeds one for the dev user; sign-in requests the
+  ``organization`` scope, and the active organization's id is the tenant. A
+  member of several organizations picks one at sign-in and switches with a
+  form ``POST /auth/organization`` (``alias``); ``/auth/login?idp=<alias>``
+  passes ``kc_idp_hint`` to go straight to an organization's identity
+  provider. A user in no organization cannot sign in unless
+  ``auth.keycloak_self_registration=own_organization``.
+- ``user_attribute``: the ``tenant_id`` user attribute, set by an
+  administrator (or, with ``auth.keycloak_self_registration=default_tenant``,
+  the default tenant for every self-registered user).
+
+A host with a TMS ``tenant-route`` keeps the TMS model in both modes: TMS
+pins the host to one tenant and its realm's ``tenant_id`` claim is used.
+
+Only for ``auth.provider=gatekeeper``. Sets the Gatekeeper's ``TENANT_SOURCE``
+and the realm's organization settings.
+
 ### `auth.provider`
 
-**Type:** `enum` · **Default:** `gatekeeper` · **Stability:** `stable` · **Backends:** node, python, rust
+**Type:** `enum` · **Default:** `gatekeeper` · **Stability:** `stable` · **Backends:** go, node, python, rust
 
 **Allowed values:** `gatekeeper`, `in_memory`, `oidc_generic`, `none`
 
@@ -1085,8 +1202,10 @@ selects *which* issuer the stack is wired to:
   container (token authority + BFF session manager, RFC 8693 token-exchange).
   Batteries-included; this reproduces today's behaviour exactly.
 - ``in_memory``: a zero-dependency dev issuer that mints test JWTs in-process
-  (no Keycloak / Gatekeeper / Redis). For local dev + tests only; refused on
-  a production posture.
+  (no Keycloak / Gatekeeper / Redis). For local dev + tests only: the service
+  starts only when ``ENV`` (else ``ENVIRONMENT`` on Python, ``APP_ENV`` on Go,
+  as each service's own config reads it) is development, dev, local, test or
+  testing; anything else, ``ci`` and unset included, is refused.
 - ``oidc_generic``: point the SDK at any external OIDC issuer (Keycloak
   direct, Auth0, Cognito, Okta) via OIDC discovery + JWKS — no Gatekeeper
   container generated. Issuer is env-driven (``AUTH_PROVIDER_*``).
@@ -1120,9 +1239,34 @@ output is byte-identical.
 BACKENDS: python (tier-1); node/rust S2S callers follow.
 REQUIRES: >1 backend; the gatekeeper auth provider for S2S credentials.
 
+### `database.allow_unverified_tenant`
+
+**Type:** `bool` · **Default:** `false` · **Stability:** `stable` · **Backends:** —
+
+_Allow a header or subdomain tenant without a verified identity._
+
+With ``auth.mode=none`` nothing verifies who sends a request, so a tenant taken
+from a header or the Host subdomain is whatever the client sends: anyone can
+read any tenant's data, and in Go a new tenant per request also escapes the
+rate limit. forge therefore refuses ``database.multitenancy`` ``shared_rls`` or
+``schema_per_tenant`` with ``database.tenant_resolution`` ``header`` or
+``subdomain`` and ``auth.mode=none``.
+
+Set this to ``true`` only when a trusted gateway in front of the services
+authenticates the caller and sets or strips the tenant header itself.
+
+With authentication, a request with a verified identity may only name that
+identity's tenant (403 otherwise), and a bearer token that does not verify is
+answered 401 (503 when it cannot be verified now) rather than ignored. A route
+that needs no sign-in, called without a token, still serves whichever tenant
+the header or host names: keep tenant data that is not public behind routes
+that require one.
+
+BACKENDS: python, go. Checked at generation.
+
 ### `database.multitenancy`
 
-**Type:** `enum` · **Default:** `none` · **Stability:** `stable` · **Backends:** python
+**Type:** `enum` · **Default:** `none` · **Stability:** `stable` · **Backends:** go, python
 
 **Allowed values:** `none`, `shared_rls`, `schema_per_tenant`, `db_per_tenant`
 
@@ -1159,15 +1303,71 @@ Discriminator for how strongly tenants are isolated in the database.
   "not yet implemented" error rather than silently producing an un-isolated
   project. Use ``shared_rls`` or ``schema_per_tenant`` today.
 
-BACKENDS: python (shared_rls, schema_per_tenant). The non-``none`` strategies
-are Python-only in 1.x — the GUC/search_path hooks + Alembic stack target the
-SQLAlchemy / Alembic stack the python-service-template ships.
+BACKENDS: python (shared_rls, schema_per_tenant), go (shared_rls). Go ships
+``shared_rls`` as a goose migration with the same policy on ``items`` plus a pgx
+transaction scope that binds ``app.current_tenant`` with ``set_config(..., true)``
+for every items-repository call; project tables add the policy in the migration
+that creates them. Without a verified token (``auth.mode=none`` or the
+platform-auth dev mode) a Go request's header/subdomain tenant becomes its
+identity's tenant and must be a UUID (400 otherwise). ``schema_per_tenant`` is
+Python-only.
 ENGINE: postgres. The GUC / search_path hooks are no-ops on non-Postgres
 dialects.
 
 **Enables fragments:**
-- on `shared_rls` → `multitenancy_rls_python`
+- on `shared_rls` → `multitenancy_rls_python`, `multitenancy_rls_go`
 - on `schema_per_tenant` → `multitenancy_schema_per_tenant_python`
+
+### `database.rls_app_role`
+
+**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** —
+
+_Run shared_rls services as a dedicated role that cannot bypass RLS._
+
+Postgres skips Row-Level Security for superusers and ``BYPASSRLS`` roles, even
+with ``FORCE ROW LEVEL SECURITY``. When on, each ``shared_rls`` backend keeps
+the owner role for its migrations only and serves requests as
+``<db_name>_app``: ``LOGIN NOSUPERUSER NOBYPASSRLS``, owning no tables, with
+SELECT/INSERT/UPDATE/DELETE on the tables and USAGE on the sequences of
+``public``. Migrations run as the owner, and ``deploy/compose/db-app-role.sh``
+then creates the role and refreshes its grants: the ``<backend>-db-role``
+one-shot in Compose; in Helm the pre-install migrate Job, or with
+``infra.inCluster`` the Deployment's init containers, so the role exists before
+the service starts. The service no longer migrates on start
+(``MIGRATE_ON_START=false``). The generated CI gets a ``tenant-isolation`` job
+that migrates a Postgres service container, runs the script and runs the
+isolation tests as the role.
+
+Turn it off when the deployment already provides such a role; the service's
+database URL must then point at it, or ``database.rls_startup_guard`` stops the
+service.
+
+Node backends get the role too, but forge enforces no RLS in them: no tenant
+binding, startup guard or isolation test. Their own policies (Prisma migrations)
+only bind a role that does not own the tables; the initial migration carries a
+commented example and OPERATIONS.md the steps.
+
+BACKENDS: python, go, node. Inert unless ``database.multitenancy=shared_rls``.
+
+### `database.rls_startup_guard`
+
+**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** —
+
+_Refuse to start a shared_rls service whose role would bypass RLS._
+
+When on, a ``shared_rls`` service checks its database role at startup and
+exits when the role is a superuser, has ``BYPASSRLS``, or owns tables in the
+database, itself or through a role it belongs to: in each case RLS is not
+enforced, and isolation would be off without any sign. The generated isolation
+tests run as a role RLS applies to and, under ``CI``, fail instead of skipping
+when they get no Postgres or no such role (with ``database.rls_app_role`` the
+CI ``tenant-isolation`` job provides both).
+
+Turn it off only for a deployment that isolates tenants some other way.
+
+Node backends have no guard: forge enforces no RLS in them (``database.rls_app_role``).
+
+BACKENDS: python, go. Inert unless ``database.multitenancy=shared_rls``.
 
 ### `database.tenant_claim_path`
 
@@ -1181,8 +1381,8 @@ by the auth ``ClaimMapper`` (``organization.id`` reads
 ``https://example.com/tenant`` is matched as a whole key first). Defaults to
 ``tenant_id`` to match the platform-auth SDK's default tenant claim.
 
-BACKENDS: python. Written into the generated ``TenantResolver`` config; no
-fragment is keyed off the value.
+BACKENDS: python, go. Written into the generated ``TenantResolver`` config;
+no fragment is keyed off the value.
 
 ### `database.tenant_header_name`
 
@@ -1194,8 +1394,8 @@ Used when ``database.tenant_resolution=header``. The HTTP header the
 ``TenantResolver`` reads the tenant id from (case-insensitive). Defaults to
 ``X-Tenant-ID``.
 
-BACKENDS: python. Written into the generated ``TenantResolver`` config; no
-fragment is keyed off the value.
+BACKENDS: python, go. Written into the generated ``TenantResolver`` config;
+no fragment is keyed off the value.
 
 ### `database.tenant_resolution`
 
@@ -1215,18 +1415,56 @@ identical across both; only the binding mechanism differs. Inert when
   via a dot-path (``database.tenant_claim_path``), reusing the auth
   ``ClaimMapper`` seam the OIDC / in_memory providers ship. The middleware
   reads ``request.state.identity`` (bound by the platform-auth middleware)
-  and extracts the configured claim.
+  and extracts the configured claim. Go reads the platform-auth SDK's
+  verified claims and falls back to the bound identity's tenant.
 - ``header``: read the tenant id from a gateway-injected request header
   (``database.tenant_header_name``). For deployments where an upstream
   proxy / API gateway already resolved + validated the tenant.
 - ``subdomain``: parse the leftmost label of the request Host header
-  (``acme.example.com`` → ``acme``). For per-tenant subdomain routing.
+  (``acme.example.com`` → ``acme``). For per-tenant subdomain routing. A
+  single label (``localhost``) or an IP host carries none.
 
-BACKENDS: python. Inert unless ``database.multitenancy != none``.
+With authentication, a header or subdomain tenant must be the verified
+identity's (403 otherwise): its tenant id, or for a label that is not a UUID,
+its tenant slug, ignoring case; the identity's tenant id is then bound.
+Without a verified identity a label that is not a UUID binds no tenant
+(``shared_rls``). With Keycloak organizations the slug is the organization's
+alias, so each tenant's host label must equal its organization's alias. The
+seeded development organization is ``default`` while Compose serves the app on
+``app.localhost``, so with ``subdomain`` the development user is refused until
+the alias and the host agree. With ``auth.keycloak_tenant_source=user_attribute``
+there is no slug, so only UUID labels are accepted.
+
+BACKENDS: python, go. Inert unless ``database.multitenancy != none``.
+
+### `deploy.helm_layout`
+
+**Type:** `enum` · **Default:** `umbrella` · **Stability:** `beta` · **Backends:** —
+
+**Allowed values:** `umbrella`, `per_service`
+
+_Helm layout under deploy.target=kubernetes — one umbrella chart, or one chart per service._
+
+How ``deploy.target=kubernetes`` packages the project for Helm.
+
+- ``umbrella`` (default): one chart at ``deploy/helm/`` holding every backend,
+  the frontends, the Ingress and the optional in-cluster datastores, installed
+  as one release.
+- ``per_service``: one chart per component, each installed as its own release
+  named after it: one per backend (``deploy/helm/<backend>/``) and per frontend,
+  plus ``postgres`` (a CloudNativePG cluster), ``redis``, ``keycloak`` and
+  ``gatekeeper`` when the project has them. Each service's Traefik routes live
+  in its own values. A service then rolls out, fails and rolls back alone, and
+  its Service is named after it on its own port, so the
+  ``INTERNAL_SERVICE_URL_<NAME>`` URLs the services already carry
+  (``http://<name>:<port>``) resolve in the cluster as in compose.
+
+Ignored unless ``deploy.target`` is ``kubernetes``. Switching layout on an
+existing project leaves the previous layout's files in place; see UPGRADING.
 
 ### `deploy.target`
 
-**Type:** `enum` · **Default:** `none` · **Stability:** `beta` · **Backends:** node, python, rust
+**Type:** `enum` · **Default:** `none` · **Stability:** `beta` · **Backends:** go, node, python, rust
 
 **Allowed values:** `none`, `docker-compose`, `kubernetes`
 
@@ -1243,6 +1481,7 @@ Selects the deployment infrastructure scaffold.
   frontend, an Ingress, per-backend ConfigMap/Secret, and optional
   in-cluster datastores. The chart is rendered from the project's actual
   topology and re-rendered on ``forge --update`` so it never goes stale.
+  ``deploy.helm_layout=per_service`` emits one chart per service instead.
 
 The chart's ``values.yaml`` is forge-owned (topology defaults, three-way
 merged on update); copy ``values-prod.yaml.example`` to ``values-prod.yaml``
@@ -1252,7 +1491,7 @@ EXTERNAL by default (managed Postgres/Redis/Keycloak via values); set
 are derived on demand via ``helm template`` (see the generated Makefile),
 so ``deploy/k8s/`` can never drift from the chart.
 
-BACKENDS: python, node, rust (tier 1 — the chart is language-agnostic).
+BACKENDS: python, node, rust, go (tier 1 — the chart is language-agnostic).
 
 **Enables fragments:**
 - on `kubernetes` → `deploy_helm_chart`
@@ -1364,7 +1603,7 @@ itsdangerous.
 
 ### `platform.agents_md`
 
-**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** node, python, rust
+**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** go, node, python, rust
 
 _Drops AGENTS.md + CLAUDE.md for AI-coding-agent orientation._
 
@@ -1375,7 +1614,7 @@ option stamp, backend layout, test commands, and the house
 conventions so agents ship PRs that match the project's style on the
 first try.
 
-BACKENDS: python, node, rust (same content, project-scoped)
+BACKENDS: python, node, rust, go (same content, project-scoped)
 
 **Enables fragments:**
 - on `true` → `agents_md`
@@ -1441,17 +1680,17 @@ ENDPOINTS: none — test infrastructure only.
 
 ### `platform.webhooks`
 
-**Type:** `bool` · **Default:** `false` · **Stability:** `beta` · **Backends:** node, python, rust
+**Type:** `bool` · **Default:** `false` · **Stability:** `beta` · **Backends:** go, node, python, rust
 
 _Outbound registry + HMAC-signed delivery (ts + nonce + body)._
 
 A registry + HMAC-SHA256 signed outbound delivery pipeline. Clients
 POST to /api/v1/webhooks to register a target URL; your code calls
 ``fireEvent`` to deliver a signed JSON payload. Receiver verifies the
-same way across all three backends — the signature header format is
+same way across every backend — the signature header format is
 identical.
 
-BACKENDS: python, node, rust
+BACKENDS: python, node, rust, go
 ENDPOINTS: /api/v1/webhooks (CRUD + /{id}/test fire)
 
 **Enables fragments:**
@@ -1459,21 +1698,22 @@ ENDPOINTS: /api/v1/webhooks (CRUD + /{id}/test fire)
 
 ### `security.csp`
 
-**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** node, python, rust
+**Type:** `bool` · **Default:** `true` · **Stability:** `stable` · **Backends:** —
 
-_Strict Content-Security-Policy + HSTS + X-Content-Type-Options via nginx._
+_Nonce-based Content-Security-Policy for the Vue frontend, served by nginx._
 
-Drops ``deploy/infra/nginx-csp.conf`` with production-ready strict CSP (no
-unsafe-inline, strict-dynamic, nonce-based script tags), HSTS, and
-related defence-in-depth headers. ``include deploy/infra/nginx-csp.conf;`` from
-any nginx server{} block.
+The frontend's nginx configuration (``apps/<frontend>/nginx.conf`` and the Helm
+chart's default server block) sends a strict Content-Security-Policy with
+``index.html``: no ``'unsafe-inline'`` or ``'unsafe-eval'``, scripts and
+stylesheets admitted by a per-response nonce (``$request_id``, written over the
+build's ``__CSP_NONCE__`` placeholder). Every response also carries
+X-Content-Type-Options, X-Frame-Options, Referrer-Policy and
+Permissions-Policy. Strict-Transport-Security is left to the TLS terminator.
 
-BACKENDS: all (project-scoped)
-DEV NOTE: relax the ``connect-src`` directive during local development
-if your dev server streams from a non-default origin.
-
-**Enables fragments:**
-- on `true` → `security_csp`
+FRONTENDS: vue without the AI chat, whose MCP panels frame remote origins
+(Svelte, Flutter, plugin frontends and chat projects are served without it)
+CUSTOMISE: add the origins your frontend calls, WebSocket ones included, to
+``connect-src`` in nginx.conf.
 
 <!-- END GENERATED:OPTIONS-CATALOG -->
 
@@ -1606,3 +1846,23 @@ Current Rust stack (Axum layer order, outermost first):
 
 1. base: correlation (propagate + set request-id), CORS
 2. fragment `security_headers` — `axum::middleware::from_fn`
+
+Current Go stack (chi middleware list in `internal/app/app.go`, outermost
+first). The list runs its first entry outermost and the built-in Go fragments
+register with `position: before`, so among them a **lower** `order` is outer,
+the reverse of the convention above:
+
+1. base: `BodyLimit`, `Correlation`, `Recover`, `CORS` (hardcoded)
+2. fragment `security_headers` (`order=80`)
+3. the `order=100` fragments in resolver order (dependency tier, then name):
+   tracing (`observability`, `observability_otel`),
+   `observability_metrics_middleware`, `platform_auth_go_middleware`, and
+   `multitenancy_rls_go`, which always sits inside platform auth
+4. the `FORGE:MIDDLEWARE_REGISTRATION` marker
+5. `position: after` entries, where a **higher** `order` is outer:
+   `MiddlewareSpec` registrations (`render_chi_middleware`) and fragment
+   `rate_limit` (`order=50`)
+6. base: `devIdentity` (`auth.mode=none` only, innermost)
+
+A Go `MiddlewareSpec`'s `order` only ranks it among the step-5 entries: every
+step-2/3 fragment wraps it, whatever its `order`.

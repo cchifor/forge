@@ -24,19 +24,23 @@ workloads:
       pullPolicy: IfNotPresent
     replicaCount: 2
     containerPort: {{ be.port }}
+{%- if be.uses_database | default(true) %}
     # The Postgres database this backend owns (matches the db_name in the DB URL
     # below). When infra.inCluster=true, templates/infra.yaml CREATEs each of
     # these in the in-cluster Postgres before the migrate hook runs.
     dbName: {{ be.db_name }}
+{%- endif %}
     # A migration runs as a pre-install/pre-upgrade Helm hook Job before the
     # Deployment rolls (see templates/jobs.yaml).
     hasMigrations: {{ "true" if be.has_migrations else "false" }}
     migrateCommand:
-{%- if be.language == "python" %}
+{%- if not (be.uses_database | default(true)) %}
+      []
+{%- elif be.language == "python" %}
       ["python", "-m", "app", "db", "upgrade"]
 {%- elif be.language == "node" %}
       ["npx", "prisma", "migrate", "deploy"]
-{%- elif be.language == "rust" %}
+{%- elif be.language in ("rust", "go") %}
       ["/app/migrate"]
 {%- else %}
       []
@@ -53,19 +57,37 @@ workloads:
       minReplicas: 2
       maxReplicas: 10
       targetCPUUtilizationPercentage: 70
+      # autoscaling/v2 metrics (Resource, ContainerResource, Pods, Object, External), added after the CPU target.
+      # Pods, Object and External need a metrics adapter serving them (prometheus-adapter, KEDA): while the HPA
+      # cannot read one of its metrics it still scales up on the others but never scales down.
+      metrics: []
+      # autoscaling/v2 behavior: scaleUp/scaleDown stabilization windows and policies
+      behavior: {}
     # Non-secret env -> ConfigMap (templates/configmap.yaml).
     env:
 {%- if be.language == "python" %}
       ENV: "production"
       LOG_LEVEL: "info"
       APP__SERVER__PORT: "{{ be.port }}"
+{%- if be.db_app_role %}
+      # The migrate step runs as the owner; {{ be.db_app_role }} cannot create tables.
+      MIGRATE_ON_START: "false"
+{%- endif %}
 {%- elif be.language == "node" %}
       NODE_ENV: "production"
       LOG_LEVEL: "info"
       APP__SERVER__PORT: "{{ be.port }}"
+{%- if be.db_app_role %}
+      # The migrate step runs as the owner; {{ be.db_app_role }} cannot create tables.
+      MIGRATE_ON_START: "false"
+{%- endif %}
 {%- elif be.language == "rust" %}
       PORT: "{{ be.port }}"
       RUST_LOG: "info"
+{%- elif be.language == "go" %}
+      ENV: "production"
+      PORT: "{{ be.port }}"
+      APP__LOGGING__LEVEL: "info"
 {%- else %}
       ENV: "production"
 {%- endif %}
@@ -103,14 +125,36 @@ workloads:
     # Secret env -> Secret (templates/secret.yaml). Placeholders only: forge
     # NEVER bakes a real credential into the chart. Override via values-prod.yaml
     # or wire an ExternalSecret (see templates/secret.yaml).
-    secretEnv:
+{%- if be.db_app_role %}
+    # database.rls_app_role: the Deployment connects as this role, which cannot
+    # bypass RLS. The migrations run with the owner credentials in
+    # migrateSecretEnv, then files/db-app-role.sh creates the role and refreshes
+    # its grants: in the pre-install migrate Job for an external database, in
+    # the pod's init containers with infra.inCluster (the in-cluster Postgres
+    # only exists once the release is installed). APP_DB_PASSWORD must match
+    # the password in the service's DB URL below.
+    dbAppRole: {{ be.db_app_role }}
+    migrateSecretEnv:
 {%- if be.language == "python" %}
       APP__DB__URL: "postgresql+asyncpg://CHANGEME@postgres:5432/{{ be.db_name }}"
+{%- else %}
+      DATABASE_URL: "postgresql://CHANGEME@postgres:5432/{{ be.db_name }}"
+{%- endif %}
+      DB_OWNER_URL: "postgresql://CHANGEME@postgres:5432/{{ be.db_name }}"
+      APP_DB_PASSWORD: "CHANGEME"
+{%- else %}
+    dbAppRole: ""
+{%- endif %}
+    secretEnv:
+{%- if be.uses_database | default(true) %}
+{%- if be.language == "python" %}
+      APP__DB__URL: "postgresql+asyncpg://{{ (be.db_app_role ~ ':') if be.db_app_role }}CHANGEME@postgres:5432/{{ be.db_name }}"
 {%- elif be.language == "node" %}
-      APP__DB__URL: "postgresql://CHANGEME@postgres:5432/{{ be.db_name }}"
-      DATABASE_URL: "postgresql://CHANGEME@postgres:5432/{{ be.db_name }}"
-{%- elif be.language == "rust" %}
-      DATABASE_URL: "postgresql://CHANGEME@postgres:5432/{{ be.db_name }}"
+      APP__DB__URL: "postgresql://{{ (be.db_app_role ~ ':') if be.db_app_role }}CHANGEME@postgres:5432/{{ be.db_name }}"
+      DATABASE_URL: "postgresql://{{ (be.db_app_role ~ ':') if be.db_app_role }}CHANGEME@postgres:5432/{{ be.db_name }}"
+{%- elif be.language in ("rust", "go") %}
+      DATABASE_URL: "postgresql://{{ (be.db_app_role ~ ':') if be.db_app_role }}CHANGEME@postgres:5432/{{ be.db_name }}"
+{%- endif %}
 {%- endif %}
 {%- endfor %}
 
@@ -129,6 +173,19 @@ frontend:
   # Ingress handles /api routing, so the pod doesn't proxy backends. Override
   # with your own server block if needed.
   nginxConf: ""
+  # security.csp: the headers the default nginx config sends with every
+  # response, and the Content-Security-Policy it sends with index.html
+  # ($request_id stands for each response's nonce). Empty when the option is
+  # off; unused when nginxConf is set.
+{%- if topology.frontend_security_headers %}
+  securityHeaders:
+{%- for name, value in topology.frontend_security_headers %}
+    {{ name }}: "{{ value }}"
+{%- endfor %}
+{%- else %}
+  securityHeaders: {}
+{%- endif %}
+  contentSecurityPolicy: "{{ topology.frontend_csp }}"
   resources:
     requests:
       cpu: 50m
@@ -136,6 +193,43 @@ frontend:
     limits:
       cpu: 200m
       memory: 256Mi
+{%- if topology.extra_frontends %}
+
+# Frontends beside the primary, keyed by name (templates/frontends.yaml). Each
+# is served on its own host, <name>.<ingress.host> unless `host` is set, with
+# the /api/<backend> paths of ingress.paths routed there too.
+frontends:
+{%- for fe in topology.extra_frontends %}
+  {{ fe.dns_name }}:
+    image:
+      repository: ghcr.io/example/{{ topology.project_slug }}-{{ fe.name }}
+      tag: latest
+      pullPolicy: IfNotPresent
+    replicaCount: 2
+    port: 80
+    # Empty = {{ fe.dns_name }}.<ingress.host>. The in-cluster gatekeeper
+    # resolves the host's first label to the project's realm; an external one
+    # needs it in GATEKEEPER_FRONTEND_HOST_LABELS.
+    host: ""
+    nginxConf: ""
+{%- if fe.security_headers %}
+    securityHeaders:
+{%- for name, value in fe.security_headers %}
+      {{ name }}: "{{ value }}"
+{%- endfor %}
+{%- else %}
+    securityHeaders: {}
+{%- endif %}
+    contentSecurityPolicy: "{{ fe.csp }}"
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 200m
+        memory: 256Mi
+{%- endfor %}
+{%- endif %}
 
 # HTTP ingress. Replaces the dev-only Traefik in docker-compose. The rewrite
 # annotation below is nginx-ingress-specific; switch className + annotations
@@ -175,8 +269,10 @@ infra:
   redis:
     image: redis:7-alpine
   keycloak:
-    image: quay.io/keycloak/keycloak:25.0
-    realm: forge
+    image: quay.io/keycloak/keycloak:26.6
+    # The project's realm: the realm JSON, the gatekeeper and the backends'
+    # auth env all use this name.
+    realm: {{ topology.keycloak_realm }}
   # In-cluster Gatekeeper (OIDC ForwardAuth + S2S token authority). OFF by
   # default even with infra.inCluster — production uses an external/managed
   # gatekeeper. Enable for a full in-cluster auth demo AFTER building+pushing
@@ -190,6 +286,10 @@ infra:
       pullPolicy: IfNotPresent
     # S2S client secret — placeholder; override or wire an ExternalSecret.
     clientSecret: "CHANGEME"
+    # auth.keycloak_tenant_source: organization | user_attribute.
+    tenantSource: {{ topology.keycloak_tenant_source }}
+    # auth.keycloak_self_registration: off | own_organization | default_tenant.
+    selfRegistration: {{ topology.keycloak_self_registration }}
 {%- endif %}
 
 # Pod security: non-root by default (matches the raw-k8s + compose posture).

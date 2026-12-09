@@ -25,7 +25,7 @@ contracts. Production boundaries are covered in [deployment](operations/deployme
 - **Gatekeeper** is the *sole* token authority for backend services.
   It mints ES256-signed JWTs from verified credentials and publishes public
   verification keys at `/auth/jwks`. Backends never trust Keycloak-issued tokens directly.
-- **`platform-auth` SDKs** (Python, Node, Rust — one per backend
+- **`platform-auth` SDKs** (Python, Node, Rust, Go — one per backend
   language forge supports) are the verifier libraries. They expose a
   small public surface (`AuthGuard`, `IdentityContext`, `JWKSCache`,
   `S2SClient`, `MayActPolicy`, `IssuerTrustMap`, `RevocationStore`,
@@ -263,11 +263,13 @@ public cross-language contract — clients dispatch on them.
 
 ### Frontend session-timeout components
 
-Three fragments ship per-frontend session-timeout pieces:
+Four fragments ship per-frontend session-timeout pieces; Vue's dialog is a fragment of its own, which an
+`app-shell` app with `auth.session_dialog: project` does not take (ADR-015):
 
 | Frontend | Fragment | Location |
 | --- | --- | --- |
-| Vue 3 | `platform_auth_session_timeout_vue` | `apps/frontend/src/shared/composables/useSessionTimeout.ts` + `apps/frontend/src/features/auth/components/SessionTimeoutModal.vue` |
+| Vue 3 | `platform_auth_session_timeout_vue` | `apps/frontend/src/shared/composables/useSessionTimeout.ts` |
+| Vue 3 | `platform_auth_session_dialog_vue` | `apps/frontend/src/features/auth/components/SessionTimeoutModal.vue` |
 | Svelte 5 | `platform_auth_session_timeout_svelte` | `apps/frontend/src/lib/core/auth/session-timeout.svelte.ts` + `apps/frontend/src/lib/features/auth/components/SessionTimeoutModal.svelte` |
 | Flutter | `platform_auth_session_timeout_flutter` | `apps/frontend/lib/src/features/auth/data/session_timeout_service.dart` + `apps/frontend/lib/src/features/auth/presentation/session_timeout_modal.dart` |
 
@@ -447,7 +449,7 @@ the gatekeeper resolves from Redis with a 60s in-process cache).
 | `SERVICE_REGISTRY_PATH` | `/run/secrets/gatekeeper-service-registry/service_registry.yaml` | argon2id-hashed S2S credentials |
 | `SVC_AUTH_BACKEND` | `preshared` | `k8s` (projected SA tokens) and `mtls` are follow-ups |
 | `TENANT_ID_CLAIM` | `https://forge/tenant_id` | JWT claim name for the tenant UUID |
-| `DEFAULT_RATE_LIMIT` | `600` | requests/minute per tenant — distinct from session-extension rate limit (4/min/session) |
+| `DEFAULT_RATE_LIMIT` | `600` | requests/minute per tenant — distinct from session-extension rate limit (4/min/session); a project can key `/auth`'s limit otherwise ([ADR-017](architecture-decisions/ADR-017-a-rate-limit-key-port-for-the-gatekeeper.md)) |
 
 ## Compliance notes
 

@@ -8,6 +8,8 @@ observability:
 * **Authentication outcomes** — per-tenant, per-method (jwt / api_key),
   per-status (success / failed / expired / redirected).
 * **Rate-limit rejections** — per-tenant 429 events.
+* **Rate-limit decisions** — admitted, refused and identity-refused
+  requests by the rate-limit key's name, without a tenant label.
 * **Auth request latency** — histogram bucketed for the ``/auth``
   critical path.
 * **API key management** — counters for create / revoke operations.
@@ -39,9 +41,12 @@ method : str
 status : str
     ``"success"`` | ``"failed"`` | ``"expired_refreshed"`` |
     ``"redirected"`` | ``"rate_limited"`` | ``"invalid_key"`` |
-    ``"csrf_rejected"`` | ``"error"`` |
+    ``"csrf_rejected"`` | ``"error"`` | ``"rate_limit_identity"`` |
     ``"session_idle_expired"`` | ``"session_absolute_expired"`` |
     ``"session_extended"``
+
+    ``rate_limit_identity`` — the rate-limit key function refused the
+    request's identity (``RateLimitIdentityError``, a 403).
 
     The three ``session_*`` statuses are emitted by the BFF inactivity
     timeout flow (see ``server_session.py``):
@@ -66,6 +71,24 @@ RATE_LIMIT_REJECTIONS = Counter(
     ["tenant_id"],
 )
 
+RATE_LIMIT_DECISIONS = Counter(
+    "gatekeeper_rate_limit_decisions_total",
+    "Rate-limit decisions of /auth, by the key's name and the decision",
+    ["key", "decision"],
+)
+"""
+Labels
+------
+key : str
+    The name of the key the request was counted under
+    (``RateLimitKey.name``: ``"tenant"`` by default), or for
+    ``identity_refused`` the ``RateLimitIdentityError``'s ``name``. Low
+    cardinality by construction: no tenant or user label.
+decision : str
+    ``"admitted"`` | ``"refused"`` (a 429) | ``"identity_refused"`` (the
+    key function raised ``RateLimitIdentityError``: a 403)
+"""
+
 # ── Auth latency ───────────────────────────────────────────────────────────
 
 AUTH_LATENCY = Histogram(
@@ -81,11 +104,19 @@ REDIS_FALLBACK_EVENTS = Counter(
     "gatekeeper_redis_fallback_total",
     "Times the service fell back from Redis to in-memory persistence",
 )
+"""
+Incremented by ``ResilientRedis`` once per switch to the in-memory store: a
+failed connection at startup, or the first failed operation on any path
+(sessions, the rate limiter's pipeline, …). Operations served from memory
+while the fallback lasts are not counted again. No labels: the series is
+exported, at 0, from the start.
+"""
 
 REDIS_RECONNECTIONS = Counter(
     "gatekeeper_redis_reconnections_total",
     "Successful Redis reconnections after a fallback period",
 )
+"""Incremented by ``ResilientRedis``'s reconnect loop once per recovery."""
 
 # ── API-key management ─────────────────────────────────────────────────────
 

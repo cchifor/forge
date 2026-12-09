@@ -30,7 +30,7 @@ from forge.appliers.files import (
     _is_ephemeral_path,
     _render_or_read,
 )
-from forge.appliers.plan import FragmentPlan
+from forge.appliers.plan import FragmentPlan, kit_replaced_paths
 from forge.capability_resolver import resolve
 from forge.config import BackendConfig, BackendLanguage, FrontendFramework, ProjectConfig
 from forge.errors import PROVENANCE_MANIFEST_MISSING, ProvenanceError
@@ -39,14 +39,16 @@ from forge.sync.forge_to_project.uninstaller import disabled_fragments
 from forge.sync.forge_to_project.updater import (
     _frontend_framework_from_manifest,
     _infer_backends,
-    frontend_app_dir,
+    _recorded_frontends,
 )
 from forge.sync.forge_to_project.updater._merge_driver import (
-    project_fragment_root,
+    frontend_targets,
+    project_fragment_roots,
     project_proxy_name,
 )
 from forge.sync.manifest import read_forge_toml
 from forge.sync.merge import file_three_way_decide, sha256_of_file
+from forge.ui_kits import DEFAULT_UI_KIT
 
 
 @dataclass(frozen=True)
@@ -141,9 +143,14 @@ def plan_update(
             context={"project_root": str(project_root)},
         )
 
+    # Attach the recorded frontends before resolving, exactly as the update does.
+    # cast: a plugin frontend's sentinel behaves like a member (see the updater).
+    frontend_framework = cast("FrontendFramework", _frontend_framework_from_manifest(data.frontend))
+    recorded = _recorded_frontends(project_root, data)
     config = ProjectConfig(
         project_name=data.project_name or project_root.name,
         backends=list(backends),
+        frontends=[fc for fc, _ in recorded],
         options=dict(data.options),
     )
     plan = resolve(config)
@@ -153,48 +160,61 @@ def plan_update(
     uninstalls = sorted(disabled_fragments(data.provenance, current_plan_fragments))
 
     # Place project-scoped fragments exactly as the update does: a
-    # frontend-targeted one inside the recorded frontend app, or not at all.
-    # cast: a plugin frontend's sentinel behaves like a member (see the updater).
-    frontend_framework = cast("FrontendFramework", _frontend_framework_from_manifest(data.frontend))
-    frontend_dir = frontend_app_dir(project_root, data.frontend, frontend_framework)
+    # frontend-targeted one inside every recorded frontend app that can take
+    # it, or not at all.
+    targets = frontend_targets(
+        config,
+        project_root,
+        app_dirs={fc.name: app_dir for fc, app_dir in recorded},
+    )
+    # The recorded Vue UI kit selects fragments' files-<kit>/ trees, as on update.
+    ui_kit = (
+        (data.frontend.ui_kit or DEFAULT_UI_KIT)
+        if frontend_framework == FrontendFramework.VUE
+        else None
+    )
+    labels = {
+        target.app_dir: "<frontend>" if i == 0 else f"<frontend:{target.name}>"
+        for i, target in enumerate(targets)
+    }
 
     decisions: list[FilePlanEntry] = []
     for rf in plan.ordered:
-        project_dir, _skip_reason = project_fragment_root(
-            rf.fragment,
-            project_root,
-            frontend_framework=frontend_framework,
-            frontend_dir=frontend_dir,
-        )
+        roots, _skip_reason = project_fragment_roots(rf.fragment, project_root, targets)
         for backend in rf.target_backends:
             impl = rf.fragment.implementations.get(backend)
             if impl is None:
                 continue
             if impl.scope == "project":
-                if project_dir is None:
-                    continue
-                backend_dir: Path | None = project_dir
-                backend_label = "<project>" if project_dir == project_root else "<frontend>"
+                places: list[tuple[Path, str, str | None]] = [
+                    (
+                        root,
+                        "<project>" if root == project_root else labels[root],
+                        ui_kit if root == project_root else root_kit,
+                    )
+                    for root, root_kit in roots
+                ]
             else:
                 backend_dir, backend_label = _backend_dir_and_label(
                     project_root, backend, config.backends, impl.scope
                 )
-            if backend_dir is None:
-                continue
-            decisions.extend(
-                _decide_for_fragment(
-                    rf.fragment.name,
-                    backend_label,
-                    impl,
-                    project_root,
-                    backend_dir,
-                    plan.option_values,
-                    file_baselines,
-                    update_mode,
-                    config,
-                    backend,
+                places = [] if backend_dir is None else [(backend_dir, backend_label, ui_kit)]
+            for backend_dir, backend_label, place_kit in places:
+                decisions.extend(
+                    _decide_for_fragment(
+                        rf.fragment.name,
+                        backend_label,
+                        impl,
+                        project_root,
+                        backend_dir,
+                        plan.option_values,
+                        file_baselines,
+                        update_mode,
+                        config,
+                        backend,
+                        ui_kit=place_kit,
+                    )
                 )
-            )
 
     return UpdatePlanReport(
         update_mode=update_mode,
@@ -294,17 +314,23 @@ def _decide_for_fragment(
     update_mode: UpdateMode,
     config: ProjectConfig,
     backend_language: BackendLanguage,
+    *,
+    ui_kit: str | None = None,
 ) -> list[FilePlanEntry]:
-    """Produce file-level decisions for one fragment × one backend."""
+    """Produce file-level decisions for one fragment × one backend.
+
+    ``ui_kit`` is the project's Vue UI kit, which selects ``files-<kit>/``.
+    """
     try:
         fp = FragmentPlan.from_impl(
             impl,
             fragment_name,
             options=option_values,
+            ui_kit=ui_kit,
         )
     except Exception:  # noqa: BLE001 — the apply pass would surface this; preview gracefully.
         return []
-    if fp.files_dir is None:
+    if fp.files_dir is None and fp.kit_files_dir is None:
         return []
 
     # Mirror the real applier (appliers/files.py::copy_files): ``*.jinja``
@@ -316,11 +342,19 @@ def _decide_for_fragment(
         config, backend_label, backend_language, backend_dir, project_root, option_values, impl
     )
 
+    # As the applier does, ``files-<kit>/`` replaces the same paths of ``files/``.
+    replaced = kit_replaced_paths(fp.kit_files_dir)
+    sources = [
+        (tree, src_path)
+        for tree in (fp.files_dir, fp.kit_files_dir)
+        if tree is not None
+        for src_path in tree.rglob("*")
+    ]
     out: list[FilePlanEntry] = []
-    for src_path in fp.files_dir.rglob("*"):
+    for tree, src_path in sources:
         if not src_path.is_file():
             continue
-        rel = src_path.relative_to(fp.files_dir)
+        rel = src_path.relative_to(tree)
         # Skip ephemeral build artefacts (``__pycache__``, caches) the applier
         # never copies — otherwise they surface as phantom ``new`` entries.
         if _is_ephemeral_path(rel):
@@ -330,6 +364,8 @@ def _decide_for_fragment(
         is_jinja = src_path.name.endswith(_JINJA_SUFFIX)
         if is_jinja:
             rel = rel.with_name(rel.name[: -len(_JINJA_SUFFIX)])
+        if tree == fp.files_dir and rel in replaced:
+            continue
         dst = backend_dir / rel
         try:
             rel_key = dst.relative_to(project_root).as_posix()

@@ -23,7 +23,7 @@ curl -fsSL https://raw.githubusercontent.com/cchifor/forge/main/install | bash
 
 Use an immutable release or commit for reproducible team installations. Docker
 and Compose v2 run the emitted development stack. Local generation/testing can
-also require Node, Rust, or Flutter for the selected targets; `--doctor` reports
+also require Node, Rust, Go, or Flutter for the selected targets; `--doctor` reports
 what is available. See [Windows development](windows.md) for platform specifics.
 
 ## Generate manually
@@ -64,6 +64,13 @@ Some legacy generation-result backend path fields do not include `services/`;
 do not use those fields as the authoritative source path. Pass `--output-dir` explicitly;
 the current CLI default can override a config-file `output_dir`. `--dry-run` renders into a temporary
 location for inspection and does not populate the requested output directory.
+
+A project can have several frontends: list them under `frontends:` instead of
+`frontend:`. The first is the primary (`apps/frontend` on `app.localhost`);
+each further one gets `apps/<name>` on `<name>.localhost`. Every frontend takes
+its pages from `features` (omitted: every backend feature; `[]`: none). See
+[`multi-frontend.yaml`](../../multi-frontend.yaml) and
+[ADR-012](../architecture-decisions/ADR-012-a-list-of-frontends.md).
 
 For a complete topology, use a preset instead of this example:
 

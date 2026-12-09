@@ -105,6 +105,16 @@ def _make_rust_backend(name: str = "backend-rust", port: int = 5002) -> BackendC
     )
 
 
+def _make_go_backend(name: str = "backend-go", port: int = 5003) -> BackendConfig:
+    return BackendConfig(
+        name=name,
+        project_name="E2E Project",
+        language=BackendLanguage.GO,
+        features=["items"],
+        server_port=port,
+    )
+
+
 def _make_frontend(
     framework: FrontendFramework,
     with_auth: bool = False,
@@ -136,7 +146,7 @@ def test_python_vue_scaffolds_and_pytest_passes(
         project_name="E2E Project",
         output_dir=str(tmp_path),
         backends=[_make_python_backend()],
-        frontend=_make_frontend(FrontendFramework.VUE),
+        frontends=[_make_frontend(FrontendFramework.VUE)],
         include_keycloak=False,
     )
     config.validate()
@@ -167,7 +177,7 @@ def test_node_svelte_scaffolds_and_vitest_passes(
         project_name="E2E Project",
         output_dir=str(tmp_path),
         backends=[_make_node_backend()],
-        frontend=_make_frontend(FrontendFramework.SVELTE),
+        frontends=[_make_frontend(FrontendFramework.SVELTE)],
         include_keycloak=False,
     )
     config.validate()
@@ -204,7 +214,7 @@ def test_rust_no_frontend_compiles(tmp_path: Path, require_cargo: None, require_
         project_name="E2E Project",
         output_dir=str(tmp_path),
         backends=[_make_rust_backend()],
-        frontend=None,
+        frontends=[],
         include_keycloak=False,
     )
     config.validate()
@@ -219,6 +229,28 @@ def test_rust_no_frontend_compiles(tmp_path: Path, require_cargo: None, require_
     assert result.returncode == 0, (
         f"rust backend failed to compile:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
     )
+
+
+def test_go_no_frontend_builds_and_tests(
+    tmp_path: Path, require_go: None, require_git: None
+) -> None:
+    config = ProjectConfig(
+        project_name="E2E Project",
+        output_dir=str(tmp_path),
+        backends=[_make_go_backend()],
+        frontends=[],
+        include_keycloak=False,
+    )
+    config.validate()
+
+    project_root = generate(config, quiet=True)
+    backend_dir = project_root / "services" / "backend-go"
+    assert (backend_dir / "go.mod").exists(), "go backend go.mod missing"
+    for command in (["go", "vet", "./..."], ["go", "test", "-count=1", "./tests/unit/..."]):
+        result = _run(command, cwd=backend_dir)
+        assert result.returncode == 0, (
+            f"go backend failed {command}:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+        )
 
 
 # -----------------------------------------------------------------------------
@@ -243,7 +275,7 @@ def test_multi_backend_with_keycloak_scaffolds(
             _make_node_backend(name="api-node", port=5011),
             _make_rust_backend(name="api-rust", port=5012),
         ],
-        frontend=_make_frontend(FrontendFramework.VUE, with_auth=True),
+        frontends=[_make_frontend(FrontendFramework.VUE, with_auth=True)],
         include_keycloak=True,
     )
     config.validate()
@@ -287,7 +319,7 @@ def test_vue_auth_off_typechecks(
         project_name="E2E Vue NoAuth",
         output_dir=str(tmp_path),
         backends=[_make_python_backend()],
-        frontend=_make_frontend(FrontendFramework.VUE, with_auth=False),
+        frontends=[_make_frontend(FrontendFramework.VUE, with_auth=False)],
         include_keycloak=False,
     )
     config.validate()
@@ -318,7 +350,7 @@ def test_console_template_greenfield_typechecks(
         project_name="E2E Console Template",
         output_dir=str(tmp_path),
         backends=[_make_python_backend()],
-        frontend=_make_frontend(FrontendFramework.VUE, with_auth=False),
+        frontends=[_make_frontend(FrontendFramework.VUE, with_auth=False)],
         components=["Console"],
         include_keycloak=False,
     )
@@ -352,7 +384,7 @@ def test_datatable_component_builds_and_preserves_state(
         project_name="E2E DataTable",
         output_dir=str(tmp_path),
         backends=[],
-        frontend=_make_frontend(FrontendFramework.VUE),
+        frontends=[_make_frontend(FrontendFramework.VUE)],
         components=["DataTable"],
         options={"backend.mode": "none", "frontend.api_target.url": "http://localhost:5000"},
         include_keycloak=False,
@@ -375,7 +407,7 @@ def test_entitylist_component_contract_types_typecheck(
         project_name="E2E EntityList",
         output_dir=str(tmp_path),
         backends=[_make_python_backend()],
-        frontend=_make_frontend(FrontendFramework.VUE, with_auth=False),
+        frontends=[_make_frontend(FrontendFramework.VUE, with_auth=False)],
         components=["EntityList"],
         include_keycloak=False,
     )
@@ -448,7 +480,7 @@ def test_entitylist_brownfield_binding_typechecks(
         project_name="E2E EntityList Brownfield",
         output_dir=str(tmp_path),
         backends=[_make_python_backend()],
-        frontend=_make_frontend(FrontendFramework.VUE, with_auth=False),
+        frontends=[_make_frontend(FrontendFramework.VUE, with_auth=False)],
         components=["EntityList"],
         options={"frontend.openapi_spec_url": str(spec)},
         include_keycloak=False,
@@ -560,7 +592,7 @@ def test_entitylist_brownfield_runtime_adapter(
         project_name="E2E EntityList Runtime",
         output_dir=str(tmp_path),
         backends=[_make_python_backend()],
-        frontend=_make_frontend(FrontendFramework.VUE, with_auth=False),
+        frontends=[_make_frontend(FrontendFramework.VUE, with_auth=False)],
         components=["EntityList"],
         options={"frontend.openapi_spec_url": str(spec)},
         include_keycloak=False,
@@ -621,7 +653,7 @@ def test_chatfirst_template_greenfield_typechecks(
         project_name="E2E ChatFirst Template",
         output_dir=str(tmp_path),
         backends=[_make_python_backend()],
-        frontend=_make_frontend(FrontendFramework.VUE, with_auth=False),
+        frontends=[_make_frontend(FrontendFramework.VUE, with_auth=False)],
         components=["ChatFirst"],
         include_keycloak=False,
     )
@@ -673,9 +705,11 @@ def test_vue_chat_on_typechecks(
         project_name="E2E Vue Chat",
         output_dir=str(tmp_path),
         backends=[_make_python_backend()],
-        frontend=_make_frontend(
-            FrontendFramework.VUE, with_auth=True, with_chat=True, with_openapi=with_openapi
-        ),
+        frontends=[
+            _make_frontend(
+                FrontendFramework.VUE, with_auth=True, with_chat=True, with_openapi=with_openapi
+            )
+        ],
         include_keycloak=False,
     )
     if with_openapi:
@@ -724,9 +758,11 @@ def test_svelte_chat_on_typechecks(
         project_name="E2E Svelte Chat",
         output_dir=str(tmp_path),
         backends=[_make_python_backend()],
-        frontend=_make_frontend(
-            FrontendFramework.SVELTE, with_auth=True, with_chat=True, with_openapi=with_openapi
-        ),
+        frontends=[
+            _make_frontend(
+                FrontendFramework.SVELTE, with_auth=True, with_chat=True, with_openapi=with_openapi
+            )
+        ],
         include_keycloak=False,
     )
     if with_openapi:
@@ -765,12 +801,14 @@ def test_flutter_minimal_analyzes(
         project_name="E2E Flutter Min",
         output_dir=str(tmp_path),
         backends=[_make_python_backend()],
-        frontend=_make_frontend(
-            FrontendFramework.FLUTTER,
-            with_auth=False,
-            with_chat=False,
-            with_openapi=True,
-        ),
+        frontends=[
+            _make_frontend(
+                FrontendFramework.FLUTTER,
+                with_auth=False,
+                with_chat=False,
+                with_openapi=True,
+            )
+        ],
         include_keycloak=False,
     )
     config.validate()
@@ -803,12 +841,14 @@ def test_flutter_full_analyzes(
         project_name="E2E Flutter Full",
         output_dir=str(tmp_path),
         backends=[_make_python_backend()],
-        frontend=_make_frontend(
-            FrontendFramework.FLUTTER,
-            with_auth=True,
-            with_chat=True,
-            with_openapi=True,
-        ),
+        frontends=[
+            _make_frontend(
+                FrontendFramework.FLUTTER,
+                with_auth=True,
+                with_chat=True,
+                with_openapi=True,
+            )
+        ],
         include_keycloak=False,
     )
     config.validate()

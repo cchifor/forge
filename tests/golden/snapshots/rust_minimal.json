@@ -1,40 +1,40 @@
 {
   "files": {
     ".agents/skills/forge-platform/SKILL.md": {
-      "size": 2953,
-      "sha256": "c35f5f6995d8332e"
+      "size": 4251,
+      "sha256": "778c0d24eb673918"
     },
     ".agents/skills/forge-platform/references/workloads.md": {
-      "size": 2280,
-      "sha256": "05122ff35ff454c8"
+      "size": 2397,
+      "sha256": "29d746e3b1958d39"
     },
     ".claude/settings.json": {
       "size": 69,
       "sha256": "062d78308067ddd1"
     },
     ".claude/skills/forge-platform/SKILL.md": {
-      "size": 2953,
-      "sha256": "c35f5f6995d8332e"
+      "size": 4251,
+      "sha256": "778c0d24eb673918"
     },
     ".claude/skills/forge-platform/references/workloads.md": {
-      "size": 2280,
-      "sha256": "05122ff35ff454c8"
+      "size": 2397,
+      "sha256": "29d746e3b1958d39"
     },
     ".editorconfig": {
       "size": 580,
       "sha256": "2ac15b8600196a9b"
     },
     ".forge/quality.json": {
-      "size": 723,
-      "sha256": "e20ed9c8595ac530"
+      "size": 762,
+      "sha256": "bc336f4cf8ea8546"
     },
     ".github/workflows/ci.yml": {
       "size": 882,
       "sha256": "88bd7425aa0337b3"
     },
     ".github/workflows/quality.yml": {
-      "size": 3203,
-      "sha256": "c56239ed83b1127b"
+      "size": 3420,
+      "sha256": "7c2d78f2bc68408b"
     },
     ".gitignore": {
       "size": 523,
@@ -56,20 +56,16 @@
       "size": 625,
       "sha256": "4e70974a9fc9f80e"
     },
-    "deploy/infra/nginx-csp.conf": {
-      "size": 1661,
-      "sha256": "22237aeddb41cfae"
-    },
     "docker-compose.yml": {
       "size": 5033,
       "sha256": "6b2aa6e589fd88e2"
     },
     "forge.toml": {
-      "size": 24837,
+      "size": 24601,
       "sha256": "<version-dependent>"
     },
     "services/api/.copier-answers.yml": {
-      "size": 545,
+      "size": 540,
       "sha256": "<version-dependent>"
     },
     "services/api/.env.example": {

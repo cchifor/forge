@@ -31,6 +31,11 @@ can omit the `services/` prefix. `--platform` selects a
 built-in platform preset. Example YAML configurations are supplied through
 `--config`; there is no built-in `--preset` flag.
 
+`--frontend vue --ui-kit nuxt-ui` renders the Vue template on Nuxt UI 4 instead
+of the default `shadcn` kit; it takes the `sidebar` layout and no AI chat (see
+[UI kits](../guides/frontend-layouts.md#ui-kits)). `--color-scheme` takes the
+template's eight schemes and, for `nuxt-ui`, any Tailwind CSS 4.3 palette name.
+
 ## Project lifecycle
 
 | Intent | Command | Meaning |
@@ -62,7 +67,11 @@ forge --quality coverage --project-path . --base-ref origin/main
 
 Use `--subject` and `--suite unit|integration|e2e` to focus a test run while
 iterating. The final coverage gate still requires all three suites for the
-inventory, with fresh source-hashed reports. Omitting `--base-ref` makes all
+inventory, with fresh source-hashed reports. A CI that tests only the subjects a
+change touches passes them as a comma-separated list with the base,
+`--quality coverage --coverage-subjects api,web --base-ref origin/main`:
+those are gated in full and the others are skipped (see
+[subset runs](../operations/generated-code-quality.md#subset-runs)). Omitting `--base-ref` makes all
 executable source new; an invalid supplied base is an error. See
 [coverage semantics](../operations/generated-code-quality.md#coverage-gate).
 

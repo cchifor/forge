@@ -5,8 +5,312 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased] — targeting 1.2.0
 
+### Gatekeeper: a rate-limit key port, and the 429's headers
+
+- `/auth`'s limiter takes its key, and optionally its limit, from a function the project registers from its
+  composition root (`app.gatekeeper.ratelimit.set_rate_limit_key`): a `RateLimitSubject` (the verified tenant, the
+  auth method, the verified claims, the host, the host's limit) in, a `RateLimitKey(key, limit=None, name="tenant")`
+  out, counted under `ratelimit:<key>:<window>`. The subject's claims are a read-only deep copy (nested mappings
+  read-only, lists as tuples), so a key function cannot change the payload the internal token is minted from. A key
+  function may be async. `RateLimitIdentityError` answers 403
+  `{"code": "rate_limit_identity"}`; any other failure is a 500, never an admission; a zero or negative limit is
+  refused when the key is built. `set_rate_limit_key(None)` restores the default, `tenant_key`
+  ([ADR-017](docs/architecture-decisions/ADR-017-a-rate-limit-key-port-for-the-gatekeeper.md)).
+- The default is unchanged: the verified tenant's bucket, its `tenant_tier` or the host's `rate_limit`, the same Redis
+  commands, decision, `X-RateLimit-*` headers, 429 body and log lines.
+- Every `/auth` answer adds `RateLimit-Policy: "<name>";q=<limit>;w=60` and
+  `RateLimit: "<name>";r=<remaining>;t=<seconds to reset>`; a 429 adds `Retry-After`. The generated HTTP exception
+  handler now passes an exception's headers to the client, so the 429 keeps them (and `X-RateLimit-*`, which it
+  dropped), as does any other `HTTPException` with headers, such as a 405's `Allow`.
+- New counter `gatekeeper_rate_limit_decisions_total{key, decision}`: the key's name and `admitted`, `refused` or
+  `identity_refused`, with no tenant label. `gatekeeper_auth_requests_total` gains the status `rate_limit_identity`.
+- **Changed:** `enforce_rate_limit(key, limit, *, name="tenant")` replaces `enforce_rate_limit(tenant_id,
+  limit_per_minute)`; positional calls behave as before.
+- **Fixed:** `gatekeeper_redis_fallback_total` and `gatekeeper_redis_reconnections_total` were defined but never
+  incremented, so an outage of the session and rate-limit store showed nothing. `ResilientRedis` now counts each
+  switch to the in-memory store once (a failed connection at startup, or the first failed operation on any path, the
+  rate limiter's pipeline included) and each recovery once. Both stay unlabelled, exported at 0 from the start.
+
+### Vue: live queries — the `event_stream` transport and a `live_query` extra
+
+- `event_stream` gains forge's own transport, `openEventStream` (`src/shared/composables/openEventStream.ts`, with
+  its bounded event-stream parser in `eventStreamParser.ts`; no dependency added): `fetch` with an abort signal, a
+  status and `Content-Type` check before anything is parsed, an idle watchdog, unbounded full-jitter reconnects with a
+  cap (`retry:`, `Retry-After`, `online`), a visible-tab-only mode, and headers from a function called on each
+  connect. A 401 or 403 backs off and calls no session endpoint. The idle watchdog also bounds connection setup.
+  Server delays (`retry:`, `Retry-After`, `bye`, the heartbeat's watchdog) are bounded to 500 ms–10 min, and a `gap`'s
+  spread to 0–10 min; nonzero idle
+  timeouts and `reconnect(0)` are raised to 500 ms. The last `retry:` persists across connections as a floor under
+  the jittered backoff. A floor is capped before the jitter is added, so the spread survives at the ceiling: `retry:`
+  waits at most twice the policy cap, `Retry-After` at most 10 min plus that cap (60 s and 10 min 30 s by default),
+  and `Retry-After` is cleared before error callbacks can reconnect. Neither going back `online` nor a return to a
+  visible tab reconnects before such a floor, or a delay given to `reconnect()` (a `bye`'s), ends, and while the floor
+  is pending both keep the jitter the wait drew above it. Many tabs can get one `Retry-After` or one `bye` at once, so
+  such a wait is due at its floor plus the jitter it drew above it; neither going back `online` nor a return to the
+  tab connects before then, even after the floor itself has ended. A `retry:` floor is the stream's own: once it has
+  ended, going back `online` may shorten the backoff's jitter above it, and a return to the tab connects at once. A
+  delay given to `reconnect()` is held to 500 ms–10 min whatever the policy's cap; under a backoff policy a random
+  part up to the first backoff's ceiling, `min(baseMs, capMs)` (1 s by default), comes on top, so the tabs one `bye`
+  reaches spread out, while a fixed schedule waits the delay exactly. With a fixed schedule (`useEventStream`'s 2, 5
+  and 10 s), a stream restores the budget only after staying open 60 s, so a server that answers and closes at once
+  spends it and stops; a tab that hides and shows restores none of it. Every `data:`
+  line counts toward the event bound;
+  id-only blocks and empty `id:` resets update the reconnect cursor and, on this transport, `useEventStream`'s
+  `lastEventId`. `useEventStream` runs on it only when an option asks
+  for it (`reconnect`, `visibleOnly`, `idleTimeoutMs`, `maxLineLength`, `maxEventLength`, or `headers` as a
+  function); without them it keeps `@microsoft/fetch-event-source` and its 2, 5 and 10 s retries, unchanged
+  ([ADR-016](docs/architecture-decisions/ADR-016-a-live-query-extra-for-the-vue-template.md)).
+- New `live_query` extra (`app-shell`, needs `event_stream`): `src/shared/live/` with the version-1 protocol
+  (`hello`, `hint`, `status`, `gap`, `bye`; a `hello` whose `v` is not 1 stops the stream whatever its other fields,
+  and a `bye` waits its `retry_ms` up to 10 min, past the 30 s backoff cap, plus up to 1 s of jitter), `createLive`
+  (one stream per application, keyed by tenant scope),
+  `liveQuery(options, { topics, ids?, reconcile? })`, which merges `{ live }` into a query's `meta`, a bridge that
+  re-reads a matching query while it polls in a visible tab (debounced, at least 5 s apart, never cancelling a read;
+  a query with `reconcile: true` and no configured interval also re-reads on `hello` and `gap` and makes up a read
+  missed while hidden, considering only enabled observers and skipping catch-up only once a read started after the
+  hint, such as a focus read, has updated the data; a `setQueryData` write does not count).
+  If no enabled observer polls, any enabled observer's configured closed gate (literal `false` included) holds
+  reconciliation; an open poller permits reads by polling parity. `useLiveRefresh({ live, topics, refresh })` for
+  stores follows that instance's scope changes and drops old pending work, and runs one refresh at a time, across an
+  `enabled` toggle or a scope switch too; `useLiveStatus` and `installFakeLive`
+  serve telemetry and tests. Both extras only add files: nothing generated
+  imports them, and an `app-shell` render without them is unchanged.
+- **Changed, `crud-app`:** it renders every extra but `live_query`, so an update brings `openEventStream.ts`,
+  `eventStreamParser.ts` and their tests, and changes `useEventStream.ts` and its test; `useEventStream`'s defaults
+  are the same. The `extras` answer of a `crud-app` app is unchanged.
+- `scripts/check_generated_quality.py --extras` overrides the `app-shell` reference's extras; the generated-quality
+  workflow adds an `app-shell-live` lane with `event_stream` and `live_query`.
+
+### Rust: building on Rust 1.100
+
+- A Rust service with `queue.backend=apalis` or `async.task_queue` moves to apalis 1.2 and apalis-redis 1.1:
+  apalis-redis 0.7.4 no longer compiles on Rust 1.100, which changed the never type's fallback, and 0.7.4 is the last
+  0.7. The queue adapter and the worker binary keep their behaviour: an error retries the job (after as many seconds
+  as its attempt number, up to 25 attempts), an `AbortError` sends it to the dead set, a delay sets the task's
+  `run_at`. An idle worker polls Redis every 100 ms, as apalis 0.7 did, since apalis 1.x otherwise waits for something
+  to wake it after an empty fetch.
+- The Rust platform-auth SDK's scope check returns the namespace-wildcard test directly, which clippy 1.100's
+  `needless_bool` asks for (the toolchain lints with `-D warnings`).
+- The `rust_ports` matrix scenario adds `async.task_queue`, so the apalis worker binary is built and linted too.
+
+### Chat apps: a DOMPurify without the template-expression bypass
+
+- A Vue or Svelte frontend with the AI chat requires `dompurify` `^3.5.0` (Vue allowed `^3.4.17`, Svelte `^3.4.16`):
+  3.5.0 is the first release fixed for GHSA-hrxw-jjj6-2g2j (high, `< 3.5.0`) and GHSA-qm7q-q8h9-jg8q (`< 3.4.18`), a
+  `SAFE_FOR_TEMPLATES` bypass. A lockfile resolved before could keep a vulnerable version; the new floor makes the
+  next install move. Apps without the chat do not depend on `dompurify` and are unchanged.
+- The canvas packages (`packages/canvas-vue`, `packages/canvas-svelte`), whose `Report` components sanitise with
+  DOMPurify, declare `^3.5.0` too (they declared `^3.4.17`), so their floors match the templates' and a later publish
+  does not ship the old range. Their workspace lockfile already resolves 3.5.1.
+
+### The app shell's page, footer, Escape and folded sub-menus
+
+- `header-sidebar` shell, additions off by default: `header.close: false` drops the Close button beside a narrow
+  screen's opened header; the page's scrolling column is `relative` and marked `data-shell="page"`;
+  `foldedSubmenu: { mode: 'popover' | 'inline', ui?, markActiveParent? }` opens the folded sidebar's sub-menus in place, their items listed
+  after their parent (`markActiveParent`, off by default, marks a shut parent active over the current page's row); `asideSlideover.dismissible: false` (a right panel kept open) no longer keeps Escape from closing
+  an opened narrow header, while an Escape another control consumed still keeps it open.
+- **Changed:** a project's `page.main` replaces the main's `flex-1` along with `p-4 sm:p-6` (the default keeps
+  `flex-1`), so its footer can follow the content; a project that already passes `page.main` loses the growth: add
+  `flex-1` to it to keep the old layout.
+- **Changed:** `collapsedSize` defaults to 3.5 rem (was 4) and the sidebar's root takes `min-w-14` (Nuxt UI's is
+  `min-w-16`), so the default folded sidebar is 3.5 rem wide; pass `sidebar: { collapsedSize: 4 }` for the old width.
+- **Changed:** the `footer` slot receives `footerClass` and renders without a `footer` element around it (the shell's
+  default footer menu keeps its own); a project's slot draws `<footer :class="footerClass">`. A project's own `footer`
+  slot that does not adopt it loses more than the border and padding: it loses the page's `contentinfo` landmark, and
+  silently, since nothing looks different. The two edge toggles come
+  last in the DOM, in zero-width layers the row's `order` places beside the page, so the keyboard reaches them after
+  the page and the right panel.
+
+### Vitest: one-line Vue warnings, a router for Nuxt UI tests
+
+- The Vue frontend's test setups print each Vue warning on one line: the message and the component chain by name
+  (`at <ULink> at <NavItem> at <VTUROOT>`), without the props Vue prints by default. The GitHub Actions runner processes
+  each log line before it uploads it, and a long line costs over a minute: a frontend's 13 Vue warnings of 200 KB each
+  added twelve minutes after its tests had passed. Every test's warnings and errors stay in the log, in CI as locally.
+- The Vue frontend's test setup on Nuxt UI (`app-shell`, and `crud-app` with `ui_kit=nuxt-ui`) gives a mounted
+  component without a router an empty memory router, so Nuxt UI's links no longer warn
+  `injection "Symbol(route location)" not found` (with every prop of the component tree in the trace). A test that
+  installs its own router, or provides its own route under `routeLocationKey`, keeps it, without a warning.
+- The two setups are one template now: a `crud-app` on Nuxt UI generated without the `msw` extra no longer imports
+  `@/shared/mocks/node`, which only renders with that extra.
+
+### Helm charts: HPA `autoscaling.metrics` and `autoscaling.behavior`
+
+- The backend and frontend charts, and each workload of the single chart, take `autoscaling.metrics`, autoscaling/v2
+  metrics (`Resource`, `ContainerResource`, `Pods`, `Object` or `External`) rendered after the CPU target, and
+  `autoscaling.behavior`, rendered as the HPA's `behavior` (scale-up and scale-down stabilization windows and
+  policies). A service whose load is not CPU, such as open streams, can scale on its own metric and scale in slowly.
+  A `Pods`, `Object` or `External` metric needs a metrics adapter serving it (prometheus-adapter, KEDA): while the
+  HPA cannot read one of its metrics it still scales up on the others but never scales down. Empty by default: the
+  rendered HPAs are unchanged and scale on CPU alone.
+
+### Per-service charts: `externalSecret.template`
+
+- The backend and gatekeeper charts take `externalSecret.template` and render it as the ExternalSecret's
+  `target.template` (a backend's migration copy gets it too), so a key can be built from others the store holds, such as
+  a database or Redis URL from a password key, and a value lives in one key of the store. Empty by default: the
+  rendered ExternalSecrets are unchanged. External Secrets' default `mergePolicy: Replace` keeps only the templated
+  keys; `mergePolicy: Merge` keeps the fetched ones beside them.
+
+### Go: `auth.provider=in_memory` and `security.sbom`
+
+- `auth.provider=in_memory` now generates Go services too: `internal/devauth` mints ES256 tokens in the process and
+  serves their JWKS through an in-process `http.Client`, `app.InitInMemoryAuth` replaces `app.InitPlatformAuth` at
+  startup, and `POST /api/v1/dev/auth/token` and `GET /api/v1/dev/auth/jwks` are served without a token. The Go
+  platform-auth middleware takes `PublicPaths`.
+- `auth.provider=in_memory` starts only when `ENV` is `development`, `dev`, `local`, `test` or `testing`, in both
+  languages; unset, `ENV` falls back to the variable the service's own config reads (`ENVIRONMENT` on Python,
+  `APP_ENV` on Go). **Breaking for Python:** the in_memory provider now refuses `ENV=ci`, as every backend's auth
+  guard already does; run CI with `ENV=testing`.
+- `security.sbom` writes `.github/workflows/sbom.yml` at the repository root. The Python workflow was written under
+  `services/<name>/.github/workflows/`, where GitHub never runs it, and its pip-audit audited the runner's own
+  environment instead of the service's. The workflow now syncs each Python service's locked environment and runs
+  cyclonedx-py and pip-audit against it, runs cyclonedx-gomod and govulncheck for each Go service on the Go release its
+  `go.mod` names (the latest patch, as its Dockerfile builds), and uploads the reports as `sbom-*` artifacts. A failed
+  sync, SBOM or audit is a warning annotation, never a failed run. `forge --update` deletes the old per-service
+  workflow and writes the root one.
+
+### Coverage gate for a subset of subjects
+
+- `forge --quality coverage --coverage-subjects a,b` (a new flag, comma-separated, with `--base-ref`) gates only the
+  named subjects, for a CI that tests only the subjects a change touches. Each named subject is gated in full.
+  Backends and frontends not named are skipped and listed in the result's new `skipped` list, unless the change
+  touched their sources, which fails. A shared package is gated when it is named, a named subject's reports exercise
+  it, or the change touched its gated sources (not its tests), from every report present; unnamed, it requires
+  coverage only of the touched files and every suite only when touched, and fails clearly when touched but reached by
+  no report. The gate fails without `--base-ref`, on an unknown name or on an empty list; the flag is refused outside
+  `--quality coverage`. Without `--coverage-subjects` the gate is unchanged, and `--subject` (abbreviations included)
+  is untouched.
+
+### Per-service Helm charts
+
+- `deploy.helm_layout` (`umbrella` by default, `per_service`): with `deploy.target=kubernetes`, `per_service` emits
+  one Helm chart per component, each installed as its own release named after it: one per backend and per frontend,
+  plus `postgres` (a CloudNativePG cluster with each backend's owner and runtime roles and its database), `redis`
+  (Valkey), `keycloak` (importing the project's realm) and `gatekeeper` when the project has them. The charts follow
+  helmart's shape (`deployment`, `image`, `container`, `service`, `configMap`, `secret`, `ingressRoute`,
+  `autoscaling`), and each service's Traefik routes and Middlewares live in its own values. A service rolls out, fails
+  its migration and rolls back alone; its Service is named after it on its own port, so the
+  `INTERNAL_SERVICE_URL_<NAME>` URLs (`http://<name>:<port>`) resolve as in compose. Credentials, including the S2S
+  client secrets and the Keycloak realm (the Secret `<release>-realm`, which holds the clients' secrets and the dev
+  user's password), stay out of ConfigMaps; `secret.enabled: false` or `externalSecret` hands a Secret to External
+  Secrets; `image.digest` wins over the tag and `imagePolicy.requireDigest` enforces it. Redis requires a password,
+  and the Redis URLs each backend's fragments and app template default to carry it; a `tenant-management-service`
+  also gets the keycloak chart's admin (`APP__TMS__KEYCLOAK_ADMIN_*`). A frontend serves on 8080 as a non-root nginx.
+  `make helm-template`, `k8s-manifests` and `helm-install` pass `--namespace $(NAMESPACE)` and each chart's
+  `values-$(ENV).yaml` when present.
+- A backend's migration Job, while `migration.waitForPostgres` (`postgres-rw`) resolves, waits until its own DB URL
+  (`migration.databaseUrlEnv`) connects and, with a managed runtime role, until that role exists, for at most
+  `migration.waitTimeoutSeconds` (120); the Job retries once and stops at `migration.activeDeadlineSeconds` (280),
+  within the default 5m hook timeout. Under `database.rls_app_role` it migrates as the owner, then grants the role
+  the backend serves as its tables. `migration.dbAppRoleManaged` is `true` with the postgres chart, which creates that
+  role; against another Postgres set it `false`, and `db-app-role.sh` creates the role with `migration.ownerSecret`'s
+  `APP_DB_PASSWORD`.
+- `db-app-role.sh`: with `APP_DB_ROLE_MANAGED=true` it leaves creating the role and its password to whatever manages
+  the database (CloudNativePG) and only checks the role is safe and grants it the owner's tables.
+- The gatekeeper chart generates `SESSION_FERNET_KEY` and `DELEGATION_GRANT_FERNET_KEY` at install and keeps them
+  across upgrades by reading the installed Secret (`lookup`: a render without cluster access, such as `helm template`
+  or Argo CD, makes new ones each time, so set them there); it refuses the compose dev keys and values that are not
+  Fernet keys. It runs `ENV=development`, the dev posture: any other `ENV` refuses `SVC_AUTH_BACKEND=preshared`, the
+  only S2S authentication the backends' clients have. The Middlewares the backends' routes name (`gatekeeper-auth`,
+  `-strip-api-key`, `-untrusted-headers`) render by default (`authMiddlewares.enabled`) wherever Traefik's
+  Middleware CRD exists or a route is enabled (`authMiddlewares.force` otherwise). The ES256 signing key lives in the
+  `gatekeeper-signing` Secret, generated once and kept across upgrades, so the Deployment rolls with `RollingUpdate`
+  and scales past one replica. The keycloak chart's `mode: production` imports only the realm's service-account users,
+  with `sslRequired: external`, and refuses an empty or `CHANGEME` admin password or secret of any confidential
+  client.
+- The gatekeeper takes an optional `KEYCLOAK_PUBLIC_BASE_URL`, the realms URL browsers reach Keycloak at: sign-in and
+  sign-out redirects use it, and a token's `iss` must then be the public realm URL, as Keycloak issues it under
+  `KC_HOSTNAME`; token, JWKS and Admin API calls keep `KEYCLOAK_BASE_URL`. Unset, nothing changes (compose). The
+  gatekeeper chart sets it to `https://auth.<host>/realms` and the keycloak chart's `hostname` defaults to
+  `https://auth.<host>`: change the two together (without `KC_HOSTNAME`, a refresh through the in-cluster URL fails).
+  The gatekeeper logs its Redis URL with the password redacted.
+- A Python backend's chart generates `APP__SECURITY__SECRET_KEY` and `APP__SECURITY__AUTH__CLIENT_SECRET`
+  (`secret.generate`) at install when `secret.stringData` leaves them out and keeps them across upgrades the same way
+  (`lookup`), since the service refuses placeholders outside `ENV=development`. A backend's default startup probe
+  (`/api/v1/health/live`) gives a first start 3 minutes before liveness applies, and under `externalSecret` its pods
+  wait for the synced Secret instead of starting without it. Every chart quotes `partOf`, so a numeric or boolean
+  project name still renders a string label. The redis chart's `persistence` applies at install only: the
+  StatefulSet's `volumeClaimTemplates` never change, so resize the PVC itself.
+- Generation refuses a backend or frontend named after an object of the infrastructure charts (`postgres-rw`,
+  `postgres-events`, `redis-auth`, `keycloak-realm`, `gatekeeper-auth`, ...) and, beside Keycloak, a further frontend
+  named `auth`, which would take the keycloak chart's host `auth.<host>`. Generation and `forge --update` copy into
+  the charts what they read with `.Files.Get`: the realm into `keycloak`, `db-app-role.sh` into each backend chart
+  with a runtime role and the synthesized S2S registry into `gatekeeper`.
+- Generation also refuses a Postgres role whose Secret, `postgres-<role>`, would pass the 63 characters of a name.
+- Fragment files under `__backend__/`, `__frontend__/`, `__postgres__/`, `__redis__/`, `__keycloak__/` or
+  `__gatekeeper__/` are written once per topology entry (not at all when the project lacks the component), with the
+  entry exposed to their Jinja as `service`.
+
+### Tenant isolation and Keycloak strategies
+
+Each safeguard below is an option, so a project can choose another strategy.
+
+- `database.rls_app_role` (default `true`): `shared_rls` Python and Go services
+  run as `<db_name>_app` (`NOSUPERUSER NOBYPASSRLS`, owns no tables). Migrations
+  keep the owner; `deploy/compose/db-app-role.sh` creates the role and refreshes
+  its grants after every migration: in Compose, in the Helm pre-install migrate
+  Job, or with `infra.inCluster` in each pod's init containers, so the role exists
+  before the service starts. The service skips its own migration
+  (`MIGRATE_ON_START=false`). The script needs an owner with `CREATEROLE`, not
+  a superuser: the role gets its attributes when created, and an existing one
+  is altered only when an attribute is unsafe. The password never reaches SQL
+  text that Postgres could log: it arrives as a startup option and the role
+  stores the SCRAM-SHA-256 verifier computed from it; a failure to set it (on
+  Postgres 16+, a role this owner did not create) reports neither. The generated CI gets a
+  `tenant-isolation` job that migrates a Postgres service container, runs the
+  script and runs the isolation tests as that role (`REQUIRE_APP_ROLE_TEST=1`,
+  so they fail there rather than skip, and skip in other jobs).
+- Node backends of a `shared_rls` project serve as `<db_name>_app` too (`database.rls_app_role`): forge enforces no
+  RLS in them, but policies they bring in their Prisma migrations only bind a role that does not own the tables. Their
+  compose service and Helm chart (both layouts) connect as the role, `APP__DB__URL` and Prisma's `DATABASE_URL` alike;
+  `<backend>-migrate` and the migration Job keep the owner; the per-service chart carries `files/db-app-role.sh`; and
+  the entrypoint migrates only under `MIGRATE_ON_START=true` (the default), as Python's does, and they set it to
+  `false`. Out of scope, deliberately: forge still enforces no RLS in Node (no tenant binding, no
+  `rls_startup_guard`, no isolation test, no `tenant-isolation` CI job), so until the project adds a policy the role
+  reads every tenant's rows. Their initial Prisma migration carries a commented `items` policy and their OPERATIONS.md
+  the steps (policy, per-request `set_config`, role check).
+- `database.rls_startup_guard` (default `true`): a `shared_rls` service exits at
+  startup when its role is a superuser, has `BYPASSRLS` or owns tables, itself or
+  through a role it belongs to (temporary tables do not count). The isolation
+  tests run as a role RLS applies to and, under CI, fail instead of skipping.
+- `database.allow_unverified_tenant` (default `false`): generation refuses
+  `shared_rls`/`schema_per_tenant` with a header or subdomain tenant and
+  `auth.mode=none`, which let any caller choose the tenant. With authentication,
+  a header or subdomain tenant must be the verified identity's (403 otherwise),
+  in Python (`shared_rls` and `schema_per_tenant`) and Go: a UUID its tenant
+  id, a slug such as `acme` its tenant slug, ignoring case. A bearer token that
+  does not verify answers 401 (503 when it cannot be verified now) instead of
+  leaving the header's tenant bound, and an unverified slug binds no tenant.
+  Go rate-limits by tenant only when the token is verified.
+- `auth.keycloak_tenant_source` (default `organization`): the gatekeeper takes
+  the tenant from the active Keycloak organization, requests the `organization`
+  scope, adds a form `POST /auth/organization` (`alias`, same-origin only) as
+  the only way to choose one (`GET /auth/login` takes no organization), and
+  passes `/auth/login?idp=` as `kc_idp_hint`. A host with a TMS
+  `tenant-route` keeps the TMS tenant. `user_attribute` keeps the `tenant_id`
+  attribute. Keycloak moves to 26.6, which Organizations require. The
+  gatekeeper refuses to start when its realm has Organizations disabled or the
+  `gatekeeper` client lacks the organization mapper, as a realm imported before
+  the upgrade does.
+- `auth.keycloak_self_registration` (default `off`): `off` closes the realm's
+  registration, and a user without a tenant (in no organization, or without a
+  `tenant_id` attribute) is refused with their Keycloak session ended.
+  `own_organization` (organizations) keeps registration and gives each new
+  user an organization of their own through the Admin API, once their email
+  is verified (the realm turns on `verifyEmail`); a concurrent first sign-in
+  waits for it, or gets a retryable 503, an organization whose member cannot
+  be added is deleted again, and a user whose only organizations are disabled
+  is refused rather than given a new one.
+  `default_tenant` (`user_attribute`) keeps the previous behaviour: every
+  self-registered user gets the default tenant, and so shares its data.
+
 ### Dependency compatibility
 
+- Require DOMPurify 3.4.17 in the canvas packages, their workspace lockfile and
+  the Vue template's chat dependencies, for GHSA-cg2g-xh64-v4q7 (critical),
+  GHSA-mrv2-3pqr-j5jr and GHSA-c6gr-qvv4-5v3f.
 - Coordinate weekly dependency updates in one cross-ecosystem PR, including
   standalone SDK manifests; refresh the generator and three emitted Python locks.
 - Exercise all authentication parity runners with installed runtime dependencies,
@@ -66,16 +370,428 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   Finish Git's automatic maintenance before generation returns, so background
   object repacking cannot race the unchanged-file check.
 
+### Go backend
+
+- Add Go as the fourth built-in backend (`language: go`, `--go-version`
+  1.27/1.26): `net/http` handlers on the chi router, pgx, goose migrations
+  embedded in a `migrate` binary, RFC-007 errors, RFC-008 layered config and
+  `log/slog` JSON logs. Services keep tenant-scoped repositories behind
+  interfaces and ship unit, integration and E2E suites.
+- Gate Go services like the other languages: `go mod tidy` locks,
+  `go mod download`/`verify` installs, `go test -coverpkg` coverprofiles
+  converted to LCOV, and E2E coverage from `go build -cover` binaries merged
+  with `go tool covdata`. A `go` lane joins the generated-quality workflow.
+- Emit Go enums and entity structs from domain specs, apply fragment
+  dependencies to `go.mod`, scaffold `go/` plugin fragment trees, and recognise
+  `go.mod` services on update.
+- Reject Go service names that equal a standard-library package; the name is
+  the module path.
+- The reference `forge-go-backend` plugin now registers `go-stdlib`.
+- Parity tier 1 now covers Go. Fragments that cover only Python, Node and Rust
+  keep tier 1 with a `DeprecationWarning` until 1.3 (UPGRADING).
+- Go services resolve the rate-limit client from the trusted end of
+  `X-Forwarded-For`, key token-exchange caches by a SHA-256 digest of the subject
+  token, refetch a JWKS for an unknown `kid` at most once per 10 s, keep
+  `db.pool_max` unless `PGX_MAX_CONNECTIONS` is set, ship every `cmd/*` binary in
+  the image, and enable production authentication only with platform auth.
+- The Go `migrate` binary takes `up` (the default), `down`, `status` and
+  `version`. It applies out-of-order migrations: forge numbers its migrations
+  below `00100` and projects number theirs from `00100`, so a later forge
+  migration still applies below an applied project migration. `status` and
+  `version` only read `goose_db_version`: they take no lock, return while
+  another run migrates, and never create the table. `status` lists applied
+  versions that have no file as `(no file)`, `down` names them instead of
+  failing with `version not found` and warns when it rolls back `00099`
+  (row-level security), and an invalid command exits 2 even when the
+  configuration is broken. The Go `OPERATIONS.md` documents the exit codes, the
+  keep-applied-files rule and row-level security for project tables.
+- Lint Go services with staticcheck 0.8.2 in `forge` verification and the
+  generated Go CI.
+- Render declarative `MiddlewareSpec` registrations for Go as chi middleware,
+  and find literal edits in Go sources with tree-sitter-go. The middleware
+  ordering design note in `docs/FEATURES.md` covers the Go stack.
+- `pii_redaction` now covers Go (parity tier 2: Python and Go). Every logger
+  built by `app.Logger` redacts, so the server, worker and `migrate` binaries do,
+  including lines logged before the configuration loads; fragments wrap it
+  through the new `app.WrapLogHandler` hook. It redacts messages, attributes,
+  groups and `slog.Any` values (maps, structs, slices, `http.Header`,
+  `*url.URL`, Stringers, `[]byte`), masks secret-named keys of any value kind
+  (`password`, `token`, `apikey`, `secretkey`, `authorization`, `cookie`, …,
+  case- and separator-insensitive), and catches URL credentials, raw JWTs,
+  `Authorization` values and quoted or prefixed secret pairs, redacting a
+  quoted value whole (spaces and escaped quotes included). Records with
+  nothing to redact pass through without extra allocations.
+- `response_cache` now covers Go: an in-memory LRU store, or Redis when
+  `RESPONSE_CACHE_URL` is set. Entries are keyed by tenant, subject, actor,
+  scopes, roles and the escaped path; only 200 responses without `Set-Cookie`
+  or `no-store`/`private` are cached; the handler's `Cache-Control` is kept and
+  `private` added for identity-scoped entries; hop-by-hop headers are never
+  stored; flushed (streaming) responses pass through; ETags are stable across
+  replicas. An unreachable Redis costs at most ~300 ms once and then a 5 s
+  bypass, never a hung request (250 ms client limits, no retries, the entry is
+  stored after the response is sent). The default key prefix is
+  `<service>:cache`. A `Set-Cookie` or `no-store`/`private` set by outer
+  middleware bypasses the cache, the handler sees the headers outer middleware
+  set, and only the handler's own headers are stored.
+- `observability.otel` on Go also pushes RED metrics over OTLP with Python's
+  names, labels and buckets (`http.server.request.count`,
+  `http.server.request.duration`, `http.server.active_requests`, labelled by
+  the chi route pattern) plus Go runtime metrics. Non-standard methods are
+  recorded as `_OTHER`, and otelhttp's own server metrics stay off, so client
+  `Host` headers and methods cannot add series.
+- `reliability.service_client` now covers Go: `internal/clients` retries
+  idempotent requests (GET, HEAD, OPTIONS, PUT, DELETE, or any request with an
+  `Idempotency-Key` header) after a 5xx, a 429 (honouring `Retry-After`), a
+  failed connection or a timeout, with jittered backoff. It follows no
+  redirects, rejects paths that do not start with `/`, caps decoded responses at
+  16 MiB (`MaxResponseBytes`), shares one in-flight client-credentials token
+  fetch, propagates the correlation and caller identity headers, and reuses the
+  generated circuit breaker (counting only 5xx responses, failed connections and
+  timeouts) and the platform-auth S2S client when those options are on.
+- `database.multitenancy=shared_rls` now covers Go: migration `00099` enables
+  and forces the `tenant_isolation_items` policy, and every items repository
+  call runs in a transaction that binds `app.current_tenant` with
+  `set_config(..., true)`. Header, subdomain and token-claim resolution take the
+  same `TENANT_*` settings as Python. Without a verified token, the header or
+  subdomain tenant becomes the request identity's tenant (a header tenant that
+  is not a UUID gets 400 `INVALID_INPUT`; subdomains count only when the
+  leftmost label is a UUID); a verified token's tenant always wins, and a
+  verified identity without a tenant binds none (a header or host cannot pick
+  one; a non-UUID claim binds none).
+  `TENANT_RLS_GUC` must stay `app.current_tenant`. The RLS integration tests run
+  as the `DATABASE_URL` role when it does not bypass RLS. `schema_per_tenant`
+  stays Python-only and is rejected for any project with Go services, which
+  would otherwise run without tenant isolation.
+- `forge --update` runs `go mod tidy` on the regenerated Go services before
+  comparing them with the project, as generation does. It no longer rewrites a
+  tidied `go.mod` into an untidy one, which made `go build`, the generated CI,
+  image builds and the quality gates fail with "go: updates to go.mod needed"
+  even on a no-op update. `go.sum` follows its `go.mod` and is recorded in
+  `forge.toml` again. Updating or planning an update of a project with Go
+  services requires `go` on PATH.
+
 ### Vue UI kits
 
 - Add `frontend.ui_kit` (`--ui-kit`) to choose the Vue template's component
-  library. `shadcn` stays the default; `nuxt-ui` is registered and becomes
-  selectable with its rendering ([ADR-011](docs/architecture-decisions/ADR-011-ui-kit-option-for-the-vue-template.md)).
+  library. `shadcn` stays the default ([ADR-011](docs/architecture-decisions/ADR-011-ui-kit-option-for-the-vue-template.md)).
   Layouts, component features and fragments declare their kits; forge refuses
   an incompatible combination before writing, naming the replacement component.
 - Render the Vue template's no-chat `App.vue` and `MainLayout.vue` and its
   no-Keycloak `useAuth.ts` from Copier conditional file names instead of
   post-generate strings; generated output is unchanged.
+- Make `nuxt-ui` selectable: the template renders its shell, screens and CRUD
+  pages on Nuxt UI 4 with its colour mode, bundled lucide icons and a brand
+  module in `src/custom/theme/` that the project owns. It takes the sidebar
+  layout without the AI chat; `--color-scheme` also takes Tailwind palette
+  names for it. A `vue-nuxt-ui` lane of the generated-quality check renders it
+  with authentication and two CRUD features.
+- Let a fragment ship a `files-<kit>/` tree whose files replace the same paths
+  of `files/` for that kit; the session-timeout dialog uses it for Nuxt UI.
+- Give a `nuxt-ui` project the official Nuxt UI agent skill, vendored from the
+  `@nuxt/ui` release forge pins, in `.agents/skills` and `.claude/skills`, and
+  the Nuxt UI MCP server in `.mcp.json` (Claude Code) and `.codex/config.toml`
+  (Codex). `scripts/vendor_nuxt_ui_skill.py` vendors a later release, and the
+  recorded upstream blob hashes let a test check the copy offline. The
+  forge-platform skill tells agents that the project's Nuxt UI setup takes
+  precedence over the skill's general setup and theming steps.
+- Accept Tailwind CSS 4.3's `mauve`, `olive`, `mist` and `taupe` as the
+  `nuxt-ui` colour scheme.
+
+### Several frontends per project
+
+- A project can declare several frontends: `frontends:` in the stack file, as
+  `backends:` is ([ADR-012](docs/architecture-decisions/ADR-012-a-list-of-frontends.md)).
+  The first is the primary and keeps the compose service `frontend`, the host
+  `app.localhost` and every Helm name it had; its folder is `apps/<name>`, with
+  the name `frontend` by default (a name is set on a `frontends:` entry; the
+  single `frontend:` table keeps `apps/frontend`). Each further one (named `frontend-<i>` by
+  default) renders into `apps/<name>` and is served on `<name>.localhost`
+  (Helm: `<name>.<ingress.host>`). Every frontend takes its pages from
+  `features`: absent is every backend feature, `[]` none, a list those pages.
+  See `multi-frontend.yaml`.
+- Fragments and components land in every app whose framework and UI kit can
+  take them; a component only where its whole closure renders.
+  The Nuxt UI agent tooling (skill, `.mcp.json`, `.codex/config.toml`) comes
+  with any app on Nuxt UI.
+- Compose and Helm deploy every app; backend routes answer on every app host.
+  The Helm chart gains `templates/frontends.yaml`, which renders nothing for one
+  frontend, and a `frontends:` values map, written only with further apps. The
+  gatekeeper resolves the first label of each further app's host
+  (`GATEKEEPER_FRONTEND_HOST_LABELS`) to its admin realm and default tenant, as
+  it does for `app`, instead of a realm of that name.
+- The quality recipe moves to version 2 and records `frontends`; `--json` adds
+  `frontends`; every app is a quality subject;
+  `scripts/check_generated_quality.py` takes `--extra-frontend NAME[:KIT]` and
+  a two-app Vue lane runs it.
+- `ProjectConfig` takes `frontends=[...]` only, as it takes `backends=[...]`;
+  `frontend` stays a property for the primary. `ProjectConfig` is internal,
+  outside the plugin API that SemVer covers (`forge/api.py`), and forge's own
+  callers and stack files are unaffected (UPGRADING).
+
+### Node 26
+
+- forge offers each backend language the versions its template's Copier prompt
+  takes, and a test holds the two lists together: Python is offered `3.13` and
+  `3.14` (`3.12` and `3.11` failed in Copier), Node `26`, `24` and `22`.
+
+- Node 26 is the default and the baseline. `BackendConfig.node_version` and the
+  stack file's default are `26` (choices `26`, `24` and `22`, which
+  `--node-version` and the template's Copier prompt take from the registry;
+  vitest 5 does not run on 20 or 18),
+  and the Node service template's `@types/node` follows `node_version`. The
+  frontend images, the e2e harness image and the generated quality workflow run
+  on `node:26-slim` / Node 26; `engines` asks for Node 26 in the Vue and Svelte
+  manifests, and the workspace root's for the oldest Node a Node service records
+  (Node 26 without one); forge's own CI runs on Node 26.
+- A pnpm or yarn frontend's image installs corepack (0.36.0, exact) before it
+  enables it: Node stopped bundling corepack in 25, so `node:26-slim` has none and
+  the image's `corepack enable` failed.
+- The Vue template takes the current libraries: vue 3.5.44, pinia 4.1.0,
+  @tanstack/vue-query 5.105.0, @tanstack/vue-virtual 3.13.50, zod 4.6.7, ky
+  2.2.0, @iconify-json/lucide 1.2.149, vite 8.3.5, @vitejs/plugin-vue 6.0.10,
+  vitest and @vitest/coverage-v8 5.0.5 (exact, and the vitest override),
+  @playwright/test 1.64.1, eslint 10.13.0, eslint-plugin-vue 10.12.0,
+  typescript-eslint 8.72.1, jsdom 30.1.3, msw 3.0.3, vue-tsc 3.3.13, prettier
+  3.9.10, autoprefixer 10.6.2, @sentry/vue 11.10.0, @types/node 26.6.6 and
+  @tsconfig/node26 26.0.1 in place of @tsconfig/node22. @nuxt/ui stays 4.12.0
+  and TypeScript ^6.0.3 (typescript-eslint's peer range ends below 6.1).
+- The Node service template takes fastify 5.12.7, @prisma/client,
+  @prisma/adapter-pg and prisma 7.10.1 (npm's `latest` for prisma is an 8.0
+  release candidate), dotenv 18.0.9, uuid 14.0.3, @biomejs/biome 2.6.4 and
+  vitest 5.0.5. The platform-auth Node SDK takes @types/node 26, vitest 5.0.5,
+  @biomejs/biome 2.6.4 and fastify 5.12.7, with its lockfile re-resolved; the
+  e2e harness takes @types/node 26 and @playwright/test 1.64.1; the Svelte
+  template and the workspace root's vitest override follow to 5.0.5, so one
+  workspace resolves one vitest.
+
+### Frontend application templates
+
+- `frontend.app_template` chooses what a Vue app contains
+  ([ADR-015](docs/architecture-decisions/ADR-015-frontend-application-templates-layouts-and-menus.md)).
+  `crud-app` (the default) is the sample application as before. `app-shell`
+  (with `ui_kit: nuxt-ui`) renders the boilerplate, a configurable shell and no
+  page: `layouts` (named, each with a `shell` and `primary`, `account` and
+  `footer` menus with sections and one level of sub-items), `routing`
+  (`landing`, `sign_in`, `not_found`, `auth_stuck`, `forbidden`, each `builtin`
+  or a project route), `auth` (`runtime: forge | project`, `session_dialog`) and
+  `extras` (the sample pages and helpers it wants). The first shell is
+  `header-sidebar`: a full-width header above Nuxt UI's dashboard sidebar,
+  page and right panel. A generated router factory composes the project's
+  routes, wrappers and actions once and refuses a menu item or contract that
+  names a missing route. See the frontend-layouts guide.
+- The `header-sidebar` shell takes extension points, all optional and rendering
+  as before when left out: `sidebar`, `aside` and `menu` pass props over its own
+  to the sidebar's `UDashboardSidebar`, the docked right panel and the primary
+  `UNavigationMenu` (sizes, `resizable`, `type: 'single'`, `tooltip`, `popover`,
+  `ui`, …); `breakpoints` sets where the sidebar, the right panel and the header
+  each turn narrow (1024 px each by default), and Nuxt UI's `lg` classes follow
+  it; `narrowSidebar: collapsed` keeps the sidebar on narrow screens as icons,
+  without a menu button; `asideButton: false` drops the header's "Show panel"
+  button. New slots: `aside-trigger` (`{ open, docked, toggle }`, at the shell's
+  root, for a trigger of the project's own), `sidebar-toggle` and `aside-toggle`
+  (`{ collapsed, toggle }`, the edge toggles). Slot props gain `sidebarNarrow`,
+  `aside` (`actions`) and `docked` (`aside`). `asideSlideover` passes `USlideover`
+  props for the panel on narrow screens (`overlay: false`, `modal: false`, …).
+  Folded, the docked panel keeps its place at no width, its content inert, so its
+  state survives and a project can animate the fold in its own CSS. `page` sets the
+  classes of the page's `main` and `footer` in place of the shell's padding and the
+  footer's line, for a footer that sits inside the page's margins. `header` sets
+  the header's sides and gaps and its actions' gap in place of the shell's.
+- Fixed in the `header-sidebar` shell: the right panel's resize handle sits on its
+  inner edge and drags towards the page (the panel is a right-hand
+  `UDashboardSidebar`; a `UDashboardPanel`'s handle follows it, at the screen's
+  edge, and drags as a left panel's); the line between the page and the panel is
+  drawn inside the panel, so the page column is the browser's width less the
+  sidebar and the panel (Nuxt UI drew it on the page, and a second one at the
+  screen's edge); the narrow screen's sidebar menu keeps its close button (the
+  shell hid the menu's header and dropped Nuxt UI's toggle); a collapsed
+  sidebar's links and sub-menu buttons keep their names for assistive
+  technology; Escape closes the header expanded on a narrow screen, once no open
+  layer in it (a search's results, a menu) takes the key first; a sidebar or
+  right panel the user cannot resize takes its configured size, not one Nuxt UI
+  stored under an earlier default (Nuxt UI stores a collapsible sidebar's size,
+  and a stored size wins; only a resizable one's is stored now); Nuxt UI's
+  `UDashboardSidebarCollapse` no longer folds the right panel with the sidebar
+  (its collapse is a global hook every collapsible `UDashboardSidebar` hears: the
+  shell folds the panel by its width, `data-folded` on its root, and hides its
+  resize handle while folded).
+- Fixed in `app-shell`'s routing: the built-in auth-stuck page moves on to the
+  address in its `next` once the sign-in answers, and "Try again" opens that
+  address afresh (it reloaded the stuck page itself, which the guard lets through,
+  so the page never left); the built-in sign-in and auth-stuck pages follow a
+  `redirect` or `next` query only to an address of the app, the normalised one
+  included (`//host`, `/\host`, a tabbed `/<tab>/host` and dot segments such as
+  `/.//host` reached another site), and fall back as for any other address when
+  the URL parser refuses the query (`//[` or `//a b` threw, which broke the
+  sign-in page and kept the auth-stuck page from rendering); a route with
+  `meta.requiresRole` needs a sign-in unless a deeper route says it needs none (a
+  public route with a role let a signed-out visit through); a `routing.forbidden`
+  that is the sign-in route is refused (a signed-in visit without the role looped
+  between it and the landing route); a project `not_found` route that redirects
+  answers unknown addresses with its redirect (the catch-all copied no view); a
+  page extra no longer marks a menu item named after it, so the item whose `to`
+  opens it is active; the router factory throws when a menu item names an action
+  the project did not pass, as it does for a missing route.
+- `app-shell` layouts may name a `landing` route of their own: `/` opens it while
+  that layout is the one mounted at `/` (`activeLayouts` mounting a host's
+  layouts), and so do the guards, the built-in pages' "Back to start" and the
+  shell's logo (`useApplicationRouting()`); a further layout's opens at
+  `/<layout>`. A host that mounts only a layout without the app's landing route
+  failed the router factory's check; the factory now names the fix.
+- Vue's session-timeout dialog is a fragment of its own,
+  `platform_auth_session_dialog_vue`, over the composable's: an `app-shell` app
+  with `auth.session_dialog: project` no longer receives forge's
+  `SessionTimeoutModal.vue` and its test, which nothing mounted, and an update to
+  `project` takes them back. `crud-app` and `builtin` apps receive the same files;
+  their provenance names the new fragment.
+- `app-shell` with `security.csp`: zod and `src/app/providers/csp.ts` load as one
+  chunk (`vendor-zod`). Rolldown runs the chunks the entry imports before the
+  entry's own body, so a schema one of them built made zod probe for eval, which
+  the policy reported.
+- An owned update deletes a scaffold file forge stops emitting only on positive
+  evidence (recorded as scaffold, written by forge, still scaffold under the
+  ownership policy, unchanged since emission), names it as taken back
+  (`taken_back` in the JSON report), and reports any other as left in place,
+  keeping its record (the dev-server overlay's rule, generalised). It
+  refuses to drop a file beside a pending `.forge-merge` proposal. Leaving the
+  sample application, switching UI kits or dropping a page no longer leaves
+  untracked files behind.
+- Vue apps without `include_chat` no longer receive the chat's
+  `ui_protocol.gen.ts`, `events.gen.ts` and `src/core/ui-protocol/`.
+- A backend feature named like a reserved page (`settings`, `home`, …) is
+  refused only for a frontend that renders it as a page.
+- The recipe records `app_template`, `layouts` (as a list of named entries, so
+  their order survives), `routing`, `auth` and `extras`;
+  `scripts/check_generated_quality.py` takes `--frontend-app-template app-shell`
+  and a `vue/app-shell` lane runs it.
+
+### Changed — manifest schema v4 → v5
+
+- `forge.toml` records several frontends in a `[[forge.frontends]]` array,
+  primary first, beside `[forge.frontend]`, which keeps the primary. A project
+  with one frontend writes no array. V4 manifests read as a list of one; the
+  re-stamp is automatic, and forge reads every older manifest itself; only a
+  tool of your own that checks the version number needs to accept 5.
+
+### Node HTTP service
+
+- Add the `http-service` app template for Node backends: the Node template
+  rendered with `use_database=false`, without Prisma, the migrate step or the
+  sample `items` entity, for stateless services. Compose, `init-db.sh` and the
+  Helm chart wire no database, DB URL or migration for it. The connection
+  pool, background tasks, queue and cache fragments skip it, as the HTTP
+  middleware skips `worker`. Its image keeps only production dependencies.
+  Without `features` it serves none, and naming CRUD features for it is
+  refused: the frontend would get pages for an API it does not serve. No
+  domain enum or entity type is emitted into it.
+- Let an app-template manifest declare `uses_database = false` for a service
+  shape without a database of its own.
+- Render a `.dockerignore` into every Node service, so a host install, build
+  output and local env files stay out of the image's build context.
+- Every Node service's E2E suite runs behind platform auth: it loads the
+  integration tier's issuer and audience defaults, serves its own keys, mints
+  a token and expects the verifier's 401 for an anonymous request. It also
+  starts the entrypoint (listen, drain on SIGTERM), and the error-handler
+  suite covers a schema failure's 422.
+- `scripts/check_generated_quality.py` takes `--app-template`; the
+  generated-quality lanes include a Node `http-service`.
+
+### Fixed
+
+- `forge --update` of a Keycloak project without the ownership recipe
+  (`.forge/quality.json`) no longer uninstalls its gatekeeper and auth
+  fragments: the manifest does not record `include_keycloak`, which the update
+  now infers from `deploy/infra/keycloak-realm.json`.
+- One realm name (the project's) in the realm JSON, the gatekeeper, realm sync,
+  service auth env and Helm, which used `app`, `forge` and the host label. The
+  in-cluster Keycloak now imports the realm. `REALM_PER_HOST=true` restores
+  realm-per-subdomain without a TMS route.
+- Logout ends the Keycloak session: a back-channel call with the refresh token,
+  then the end-session redirect with `id_token_hint`, `client_id` and
+  `post_logout_redirect_uri` (over the request's own scheme without
+  `X-Forwarded-Proto`). The gatekeeper client accepts callbacks and logout
+  redirects only from the apps' origins: every frontend's local host in
+  Compose, and in Helm `ingress.host` and each frontend's host, filled in at
+  install.
+- With a header or subdomain tenant that matches the verified identity by
+  slug, Python services bind the identity's tenant id for RLS, not the slug.
+- A sign-in completes only in the browser that started it: `/auth/login` sets
+  a short-lived HttpOnly, SameSite=Lax cookie (path `/callback`) whose value
+  the OIDC state envelope holds, and `/callback` refuses the state without it.
+  A `/callback` link from someone else's sign-in can no longer open their
+  session, and their organization, in another browser.
+- `POST /auth/session` no longer revives a session that expired from inactivity,
+  even when it expires during the call (`SET … XX`).
+- The gatekeeper rate-limits by the session's (or API key's) tenant, not the
+  host label, so `tenant_tier:<tenant id>` applies.
+- Vue `useSessionTimeout` no longer attaches listeners after unmount, cancels the
+  pending debounce on a manual extend, and starts listening when `reload()`
+  finds a live session.
+- Template updates re-render every app of a framework and every backend of a
+  language, not only the first match; a recorded app that is gone is skipped
+  instead of being replaced by another app. A template's recorded version
+  moves only when each of its re-renders applied (or left sidecars).
+- `frontend.features` in a stack file is read; it was dropped.
+- The Svelte template accepts an empty `features` list.
+- Add `@types/opossum` with the Node circuit breaker. opossum ships no types,
+  so the strict tsconfig stopped `tsc` and the image build with TS7016.
+- Default `GATEKEEPER_ISSUER` and `SERVICE_AUDIENCE` for a Node service's
+  integration suite (`tests/integration/setup-env.ts`), so a service with
+  platform auth no longer fails at `buildApp()` outside the stack. Values the
+  environment sets still win.
+- `forge --update` rebuilds each backend with the app template that rendered
+  it, read back from its `.copier-answers.yml`. It rebuilt every backend as
+  `crud-service`, so fragments that skip a `worker` or an `http-service` were
+  planned for it.
+- The single `backend:` table of a stack file reads `app_template`; it was
+  ignored.
+- A Node service's `docker-compose.yaml` and `docker-compose.fragment.yaml`
+  set `APP__SERVER__PORT`, which its config reads. With `PORT`, a service on a
+  port other than 5000 still listened on 5000.
+- Ignore Finder's `.DS_Store` in the generator fingerprint and the quality
+  scans, as the built package does. Opening an installed generator in Finder
+  made it fail "generator differs from recorded source".
+- A Node service's `/api/v1/health/deep` checks Redis once, within 2 seconds
+  as the Python, Rust and Go checks do, and closes the client. The Redis
+  client reconnected without end, so an unreachable Redis held the request
+  open and left a client behind for each one.
+- `security.csp` now protects the Vue frontend without the AI chat. The
+  frontend's `nginx.conf` and the Helm chart's default server block send a
+  nonce-based Content-Security-Policy with `index.html` and defence-in-depth
+  headers with every response; the build stamps the nonce placeholder nginx
+  replaces per response. The standalone `deploy/infra/nginx-csp.conf`, which
+  nothing included and which named an undefined nginx variable, is no longer
+  emitted. Both Vue lanes run the browser suites against the production build
+  under the policy and fail on any violation.
+- Run the Vue and Svelte browser suites, and the content-security check, with
+  the project's own authentication setting instead of forcing it off, which
+  made specs that mock the session, signed in or out, fail. The template's
+  specs answer `/auth/userinfo` in the page with `tests/e2e/session.ts`.
+- Stop admitting `ws:` and `wss:` in the frontend policy's `connect-src`: either
+  scheme alone admitted every host, and the template opens no WebSocket.
+- Let the content-security check serve a policy a project keeps in a header
+  template of its own, named in `csp-check.json` with the values of its
+  variables; both that and an inline policy in `nginx.conf` is an error. The
+  check replaces the policy's own report directives with its collector, so a
+  `report-to` cannot hide a violation from it, and fails unless a canary page
+  of its own, under a fixed policy, is reported: an empty report file used to
+  pass.
+- Keep the content-security check's server up on bad input. A report body that
+  is no JSON object threw in the collector, and a path with a malformed
+  percent-escape threw while looking for a file; either ended the server and
+  the run. Both are now answered 400. The body is recorded as an unreadable
+  report, which fails the check instead of vanishing.
+- Generate `deploy/compose/init-db.sh` executable. Postgres runs an init script
+  it sees as executable and sources the rest; Docker Desktop's file sharing
+  reports a bind-mounted 0644 file as executable but refuses to run it, so on
+  macOS only `POSTGRES_DB` was created and Keycloak and every backend's
+  migration failed.
+- Emit `apps/<frontend>/.dockerignore` for the frontend image. Its build
+  context is the whole application directory, and `COPY . .` merges a host
+  `node_modules`, build output and `.env.*.local` files file by file over the
+  image's own install: a local install sent hundreds of megabytes of context
+  to every `docker compose build`, and a local `.env.production.local` was
+  inlined into the served bundle.
 
 ### Platform routing
 
@@ -270,6 +986,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Plugin SDK
 
+- **SDK 1.6:** `ForgeAPI.add_frontend_layout` takes `ui_kits`, the Vue UI kits
+  a plugin layout renders with, as a `layout.toml` declares them.
 - **`add_backend` now genuinely generates** (#224): registering a backend
   language through `ForgeAPI.add_backend` produces a working project end to
   end, not just a registry entry. The paths that coerced the language string

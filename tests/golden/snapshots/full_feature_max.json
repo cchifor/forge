@@ -1,40 +1,40 @@
 {
   "files": {
     ".agents/skills/forge-platform/SKILL.md": {
-      "size": 2953,
-      "sha256": "c35f5f6995d8332e"
+      "size": 4251,
+      "sha256": "778c0d24eb673918"
     },
     ".agents/skills/forge-platform/references/workloads.md": {
-      "size": 2280,
-      "sha256": "05122ff35ff454c8"
+      "size": 2397,
+      "sha256": "29d746e3b1958d39"
     },
     ".claude/settings.json": {
       "size": 69,
       "sha256": "062d78308067ddd1"
     },
     ".claude/skills/forge-platform/SKILL.md": {
-      "size": 2953,
-      "sha256": "c35f5f6995d8332e"
+      "size": 4251,
+      "sha256": "778c0d24eb673918"
     },
     ".claude/skills/forge-platform/references/workloads.md": {
-      "size": 2280,
-      "sha256": "05122ff35ff454c8"
+      "size": 2397,
+      "sha256": "29d746e3b1958d39"
     },
     ".editorconfig": {
       "size": 580,
       "sha256": "2ac15b8600196a9b"
     },
     ".forge/quality.json": {
-      "size": 1704,
-      "sha256": "dc4f2238208c3d1d"
+      "size": 2543,
+      "sha256": "91b2fc6ae6dee917"
     },
     ".github/workflows/ci.yml": {
       "size": 1089,
       "sha256": "3a519b182478cbdf"
     },
     ".github/workflows/quality.yml": {
-      "size": 3203,
-      "sha256": "c56239ed83b1127b"
+      "size": 3420,
+      "sha256": "7c2d78f2bc68408b"
     },
     ".gitignore": {
       "size": 523,
@@ -53,8 +53,12 @@
       "sha256": "77ac9733140f48bb"
     },
     "apps/frontend/.copier-answers.yml": {
-      "size": 1275,
+      "size": 1355,
       "sha256": "<version-dependent>"
+    },
+    "apps/frontend/.dockerignore": {
+      "size": 510,
+      "sha256": "35cfb7ec48840d8f"
     },
     "apps/frontend/.env": {
       "size": 82,
@@ -70,7 +74,7 @@
     },
     "apps/frontend/Dockerfile": {
       "size": 561,
-      "sha256": "601806cd08a11e8c"
+      "sha256": "56ff1fc05ad2dbc5"
     },
     "apps/frontend/README.md": {
       "size": 1628,
@@ -89,8 +93,8 @@
       "sha256": "4c3d4296d9064a68"
     },
     "apps/frontend/index.html": {
-      "size": 708,
-      "sha256": "2afa46af68c9e227"
+      "size": 667,
+      "sha256": "43bcfaa4f6332ffe"
     },
     "apps/frontend/nginx.conf": {
       "size": 146,
@@ -105,8 +109,8 @@
       "sha256": "42a1a249ee3641ff"
     },
     "apps/frontend/package.json": {
-      "size": 2433,
-      "sha256": "df74089a9c8b9258"
+      "size": 2432,
+      "sha256": "a4824c5bfe786c90"
     },
     "apps/frontend/playwright.quality.config.ts": {
       "size": 385,
@@ -121,24 +125,32 @@
       "sha256": "0f61424bd6ad73f8"
     },
     "apps/frontend/scripts/post_generate.py": {
-      "size": 18355,
-      "sha256": "81907fd696cc0e68"
+      "size": 20331,
+      "sha256": "de82565770eb4e5e"
     },
     "apps/frontend/scripts/remap-browser.mjs": {
       "size": 778,
       "sha256": "078da64f2ee555a7"
     },
     "apps/frontend/src/app/App.vue": {
-      "size": 702,
-      "sha256": "06f8adb5d1537975"
+      "size": 957,
+      "sha256": "f3cf3d728833f42d"
     },
     "apps/frontend/src/app/NotFoundPage.vue": {
       "size": 528,
       "sha256": "5e29cf8f140381a5"
     },
     "apps/frontend/src/app/main.ts": {
-      "size": 1525,
-      "sha256": "c73e60b850d3d977"
+      "size": 1613,
+      "sha256": "637a9a10fb1365dc"
+    },
+    "apps/frontend/src/app/providers/csp.test.ts": {
+      "size": 544,
+      "sha256": "9b455141166e4259"
+    },
+    "apps/frontend/src/app/providers/csp.ts": {
+      "size": 961,
+      "sha256": "e97822f3320470d3"
     },
     "apps/frontend/src/app/providers/query-client.test.ts": {
       "size": 1175,
@@ -161,8 +173,8 @@
       "sha256": "feac198e6d894d28"
     },
     "apps/frontend/src/app/styles/main.css": {
-      "size": 6143,
-      "sha256": "eebba5b9c35a8a7d"
+      "size": 6181,
+      "sha256": "142445b3f8032448"
     },
     "apps/frontend/src/core/ui-protocol/types.ts": {
       "size": 457,
@@ -640,6 +652,14 @@
       "size": 1221,
       "sha256": "7372f68352277f3a"
     },
+    "apps/frontend/src/shared/composables/eventStreamParser.test.ts": {
+      "size": 4352,
+      "sha256": "295730643805b7e4"
+    },
+    "apps/frontend/src/shared/composables/eventStreamParser.ts": {
+      "size": 5776,
+      "sha256": "6cbc2666fc5d5c76"
+    },
     "apps/frontend/src/shared/composables/formatListSubtitle.test.ts": {
       "size": 925,
       "sha256": "d2e2b187f10a31e3"
@@ -647,6 +667,14 @@
     "apps/frontend/src/shared/composables/formatListSubtitle.ts": {
       "size": 1335,
       "sha256": "58176f0d3a65b647"
+    },
+    "apps/frontend/src/shared/composables/openEventStream.test.ts": {
+      "size": 36112,
+      "sha256": "aa4cec0393326b50"
+    },
+    "apps/frontend/src/shared/composables/openEventStream.ts": {
+      "size": 20594,
+      "sha256": "da89ead04c38b695"
     },
     "apps/frontend/src/shared/composables/useApiClient.ts": {
       "size": 160,
@@ -693,12 +721,12 @@
       "sha256": "49accc9614fd9de4"
     },
     "apps/frontend/src/shared/composables/useEventStream.test.ts": {
-      "size": 2405,
-      "sha256": "04a4b78a01d686e3"
+      "size": 6910,
+      "sha256": "d8b8e761ad1d600e"
     },
     "apps/frontend/src/shared/composables/useEventStream.ts": {
-      "size": 4098,
-      "sha256": "b6c7c9642ed9bbe1"
+      "size": 7384,
+      "sha256": "aec1879515c2ff07"
     },
     "apps/frontend/src/shared/composables/usePageHeader.test.ts": {
       "size": 2118,
@@ -725,12 +753,12 @@
       "sha256": "415a5a1d58b41e87"
     },
     "apps/frontend/src/shared/composables/useSessionTimeout.test.ts": {
-      "size": 9217,
-      "sha256": "83b2c4af4f8b9d13"
+      "size": 10817,
+      "sha256": "3c7fd796299612f2"
     },
     "apps/frontend/src/shared/composables/useSessionTimeout.ts": {
-      "size": 9925,
-      "sha256": "35a26e80e20a90bb"
+      "size": 10333,
+      "sha256": "bfcfc14f694b4fd9"
     },
     "apps/frontend/src/shared/composables/useSidebarShortcut.test.ts": {
       "size": 1441,
@@ -1213,20 +1241,20 @@
       "sha256": "0dcdb8605fd8f9b6"
     },
     "apps/frontend/src/test/setup.ts": {
-      "size": 539,
-      "sha256": "1172e1baef2987f5"
+      "size": 848,
+      "sha256": "c726c8da97fa9d73"
     },
     "apps/frontend/tailwind.config.ts": {
       "size": 163,
       "sha256": "e309286e33878d5e"
     },
     "apps/frontend/tests/e2e/application.spec.ts": {
-      "size": 1885,
-      "sha256": "f6a5b70552e39a32"
+      "size": 2128,
+      "sha256": "07edb98af8299473"
     },
     "apps/frontend/tests/e2e/crud.ts": {
-      "size": 4391,
-      "sha256": "f34e8c5e1beafe7c"
+      "size": 4638,
+      "sha256": "fba7086d89f2e450"
     },
     "apps/frontend/tests/e2e/health.ts": {
       "size": 817,
@@ -1239,6 +1267,10 @@
     "apps/frontend/tests/e2e/orders.spec.ts": {
       "size": 71,
       "sha256": "cc281f01080a837f"
+    },
+    "apps/frontend/tests/e2e/session.ts": {
+      "size": 1351,
+      "sha256": "5b26cc9727297977"
     },
     "apps/frontend/tests/integration/button.test.ts": {
       "size": 504,
@@ -1317,8 +1349,8 @@
       "sha256": "6f7ab7e130a98c5b"
     },
     "deploy/infra/gatekeeper/README.md": {
-      "size": 549,
-      "sha256": "2feeb9c03f762d51"
+      "size": 3546,
+      "sha256": "6011db6aed998d4d"
     },
     "deploy/infra/gatekeeper/config/default.yaml": {
       "size": 1896,
@@ -1329,8 +1361,8 @@
       "sha256": "8ee9220daf14615a"
     },
     "deploy/infra/gatekeeper/config/production.yaml": {
-      "size": 1184,
-      "sha256": "96b81110decce336"
+      "size": 1269,
+      "sha256": "c1be5d87ad7da3b7"
     },
     "deploy/infra/gatekeeper/config/secrets.production.yaml.example": {
       "size": 280,
@@ -1433,12 +1465,12 @@
       "sha256": "245bbc9d767021be"
     },
     "deploy/infra/gatekeeper/src/app/core/errors.py": {
-      "size": 2298,
-      "sha256": "c286523002cca398"
+      "size": 2440,
+      "sha256": "1d98b333b9e85f57"
     },
     "deploy/infra/gatekeeper/src/app/core/lifecycle.py": {
-      "size": 9589,
-      "sha256": "a98d40091689a57e"
+      "size": 9742,
+      "sha256": "dbea3dd748d0f004"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/__init__.py": {
       "size": 697,
@@ -1449,24 +1481,24 @@
       "sha256": "b192fd702de61396"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/apikeys_api.py": {
-      "size": 12618,
-      "sha256": "97fff7148e9cbbf9"
+      "size": 12649,
+      "sha256": "5d07d23479c5e9e2"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/authz.py": {
       "size": 2901,
       "sha256": "0d031823b3226dd2"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/config.py": {
-      "size": 17747,
-      "sha256": "bc0f5ed7ae44df67"
+      "size": 20624,
+      "sha256": "8efbc6a8aee2cdfb"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/delegation_grant.py": {
       "size": 7041,
       "sha256": "2c7322a606f0fcb5"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/helpers.py": {
-      "size": 11176,
-      "sha256": "550b68fe9ec298bd"
+      "size": 14587,
+      "sha256": "4fd50427dd6ab669"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/http_client.py": {
       "size": 4803,
@@ -1481,60 +1513,64 @@
       "sha256": "fc3074e3a2111eb6"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/jwks.py": {
-      "size": 5508,
-      "sha256": "fc54102cfcf19458"
+      "size": 6083,
+      "sha256": "2913f17da2e1d4ba"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/key_store.py": {
       "size": 8629,
       "sha256": "5d560ac4905cd9b7"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/keycloak_admin.py": {
-      "size": 3877,
-      "sha256": "ed1916c3f4369498"
+      "size": 5754,
+      "sha256": "a4dd2c7e240c9c3c"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/metrics.py": {
-      "size": 4897,
-      "sha256": "7b3deae1cb54bd9e"
+      "size": 6208,
+      "sha256": "7c30a558571fb354"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/oidc.py": {
-      "size": 4359,
-      "sha256": "e5153f781070d1a1"
+      "size": 5332,
+      "sha256": "7145f4f588d1c31b"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/oidc_pkce.py": {
       "size": 4901,
       "sha256": "7600958719f667d7"
     },
+    "deploy/infra/gatekeeper/src/app/gatekeeper/organizations.py": {
+      "size": 3622,
+      "sha256": "8e269461e528fde0"
+    },
     "deploy/infra/gatekeeper/src/app/gatekeeper/ratelimit.py": {
-      "size": 2766,
-      "sha256": "27019929bb1db31d"
+      "size": 11483,
+      "sha256": "4f9901202f228d2c"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/realm_invariants.py": {
-      "size": 7408,
-      "sha256": "5dcfb41fc0592d61"
+      "size": 9688,
+      "sha256": "3a101af1fea7e572"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/redis.py": {
-      "size": 24989,
-      "sha256": "bebbec570db9b36e"
+      "size": 27906,
+      "sha256": "5d4d008e2ed35bff"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/routes.py": {
-      "size": 41357,
-      "sha256": "5de9958fd346872b"
+      "size": 58897,
+      "sha256": "e10d6964def56f8a"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/routes_jwks.py": {
       "size": 1839,
       "sha256": "a291d21841b463ae"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/routes_session.py": {
-      "size": 9103,
-      "sha256": "198b4e60cbf9e241"
+      "size": 9101,
+      "sha256": "a5a0472e9a565e78"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/scopes.py": {
       "size": 1718,
       "sha256": "9c78204cea910aa0"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/server_session.py": {
-      "size": 14896,
-      "sha256": "52c90aac44694e93"
+      "size": 15249,
+      "sha256": "8b3aa508d7322b5b"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/service_registry.py": {
       "size": 5998,
@@ -1549,8 +1585,8 @@
       "sha256": "57ac8f8bd6d5c3fe"
     },
     "deploy/infra/gatekeeper/src/app/gatekeeper/tenant_config.py": {
-      "size": 5115,
-      "sha256": "8609cdad51324d84"
+      "size": 6323,
+      "sha256": "4c355667e56ebabf"
     },
     "deploy/infra/gatekeeper/src/app/main.py": {
       "size": 4090,
@@ -1565,8 +1601,8 @@
       "sha256": "8c8d63d3825703e6"
     },
     "deploy/infra/gatekeeper/src/app/middleware/log_redaction.py": {
-      "size": 4068,
-      "sha256": "4147b8b1df4b0262"
+      "size": 4799,
+      "sha256": "4d17dddc2f3a3d3c"
     },
     "deploy/infra/gatekeeper/src/app/middleware/logging.py": {
       "size": 3741,
@@ -1602,7 +1638,7 @@
     },
     "deploy/infra/keycloak/Dockerfile": {
       "size": 368,
-      "sha256": "173308d6bc79f077"
+      "sha256": "325b8047b6e09533"
     },
     "deploy/infra/keycloak/themes/vscode/login/resources/css/styles.css": {
       "size": 23365,
@@ -1613,24 +1649,20 @@
       "sha256": "b0d710cd06b5c9d2"
     },
     "deploy/infra/keycloak-realm.json": {
-      "size": 6098,
-      "sha256": "73cf666d9f036dd9"
-    },
-    "deploy/infra/nginx-csp.conf": {
-      "size": 1661,
-      "sha256": "22237aeddb41cfae"
+      "size": 6601,
+      "sha256": "684a4f0133ff177e"
     },
     "docker-compose.yml": {
-      "size": 13275,
-      "sha256": "1382f086b4a75dde"
+      "size": 13362,
+      "sha256": "27ab0d81aa29dbb1"
     },
     "forge.toml": {
-      "size": 183234,
+      "size": 184179,
       "sha256": "<version-dependent>"
     },
     "package.json": {
-      "size": 690,
-      "sha256": "eb4a595b30077947"
+      "size": 689,
+      "sha256": "0943c844a6bfeb90"
     },
     "packages/platform-auth/README.md": {
       "size": 1468,
@@ -1749,7 +1781,7 @@
       "sha256": "459f95079ae5c647"
     },
     "services/api/.copier-answers.yml": {
-      "size": 544,
+      "size": 543,
       "sha256": "<version-dependent>"
     },
     "services/api/.env.example": {
@@ -1841,8 +1873,8 @@
       "sha256": "66de67c35887d2bb"
     },
     "services/api/entrypoint.sh": {
-      "size": 506,
-      "sha256": "df2a39103908a6ed"
+      "size": 880,
+      "sha256": "621f211454b2f7c1"
     },
     "services/api/pyproject.toml": {
       "size": 4168,
@@ -2569,12 +2601,12 @@
       "sha256": "d3c7f25811409282"
     },
     "tests/e2e/.copier-answers.yml": {
-      "size": 592,
+      "size": 591,
       "sha256": "<version-dependent>"
     },
     "tests/e2e/Dockerfile": {
       "size": 461,
-      "sha256": "8ba57ee26349df3c"
+      "sha256": "804df94be7277607"
     },
     "tests/e2e/_tasks/answers.json": {
       "size": 88,
@@ -2614,7 +2646,7 @@
     },
     "tests/e2e/package.json": {
       "size": 519,
-      "sha256": "97016fa4267c48ad"
+      "sha256": "28b065fe490f0745"
     },
     "tests/e2e/playwright.config.ts": {
       "size": 679,

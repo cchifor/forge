@@ -24,5 +24,12 @@ spec:
         target:
           type: Utilization
           averageUtilization: {{ $w.autoscaling.targetCPUUtilizationPercentage }}
+    {{- with $w.autoscaling.metrics }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with $w.autoscaling.behavior }}
+  behavior:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 {{- end }}
 {{- end }}

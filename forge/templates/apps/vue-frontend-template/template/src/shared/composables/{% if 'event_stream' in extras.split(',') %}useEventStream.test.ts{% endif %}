@@ -1,0 +1,178 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { mount } from '@vue/test-utils'
+import { defineComponent } from 'vue'
+
+// Capture the options fetchEventSource is called with so we can drive the
+// connection-state machine deterministically without a real SSE endpoint.
+let captured: { url: string; opts: any } | null = null
+vi.mock('@microsoft/fetch-event-source', () => ({
+  fetchEventSource: (url: string, opts: any) => {
+    captured = { url, opts }
+    return new Promise<void>(() => {}) // never resolves; caller reads refs
+  },
+}))
+
+import { useEventStream } from '@/shared/composables/useEventStream'
+
+const msg = (id: string, data = '') => ({ id, data, event: '', retry: undefined })
+
+describe('useEventStream', () => {
+  beforeEach(() => {
+    captured = null
+  })
+
+  it('opens, tracks lastEventId, and forwards messages', async () => {
+    const received: string[] = []
+    const r = useEventStream({
+      url: '/sse',
+      onMessage: (m) => received.push(m.id),
+      autoDisconnectOnUnmount: false,
+    })
+    expect(r.connection.value).toBe('connecting')
+
+    await captured!.opts.onopen()
+    expect(r.connection.value).toBe('open')
+
+    captured!.opts.onmessage(msg('e1', 'hi'))
+    expect(r.lastEventId.value).toBe('e1')
+    expect(received).toEqual(['e1'])
+  })
+
+  it('forwards initial Last-Event-ID and custom headers on connect', () => {
+    useEventStream({
+      url: '/sse',
+      onMessage: () => {},
+      initialLastEventId: 'e9',
+      headers: { 'X-Auth': 'tok' },
+      autoDisconnectOnUnmount: false,
+    })
+    expect(captured!.opts.headers['Last-Event-ID']).toBe('e9')
+    expect(captured!.opts.headers['X-Auth']).toBe('tok')
+  })
+
+  it('backs off on the 2s/5s/10s schedule, then exhausts the budget', () => {
+    const r = useEventStream({ url: '/sse', onMessage: () => {}, autoDisconnectOnUnmount: false })
+    expect(captured!.opts.onerror(new Error('x'))).toBe(2000)
+    expect(captured!.opts.onerror(new Error('x'))).toBe(5000)
+    expect(captured!.opts.onerror(new Error('x'))).toBe(10000)
+    // 4th failure exceeds the budget — rethrow stops fetch-event-source.
+    expect(() => captured!.opts.onerror(new Error('x'))).toThrow()
+    expect(r.connection.value).toBe('error')
+  })
+
+  it('disconnect aborts and marks the connection closed', () => {
+    const r = useEventStream({ url: '/sse', onMessage: () => {}, autoDisconnectOnUnmount: false })
+    r.disconnect()
+    expect(r.connection.value).toBe('closed')
+  })
+})
+
+describe('useEventStream on forge transport', () => {
+  const sse = () =>
+    new Response(new ReadableStream<Uint8Array>(), { headers: { 'Content-Type': 'text/event-stream' } })
+
+  beforeEach(() => {
+    captured = null
+    vi.useFakeTimers()
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('stays on fetch-event-source without the new options', () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    useEventStream({ url: '/sse', onMessage: () => {}, headers: { 'X-Auth': 'tok' }, autoDisconnectOnUnmount: false })
+    expect(captured).not.toBeNull()
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('runs on forge transport when an option asks for it, and maps its states', async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('id: 5\ndata: hi\n\n'))
+      },
+    })
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    const received: string[] = []
+    const r = useEventStream({
+      url: '/sse',
+      onMessage: (m) => received.push(m.data),
+      headers: () => ({ 'X-Auth': 'fresh' }),
+      idleTimeoutMs: 30_000,
+      autoDisconnectOnUnmount: false,
+    })
+    expect(captured).toBeNull()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetchMock.mock.calls[0]![1].headers['X-Auth']).toBe('fresh')
+    expect(r.connection.value).toBe('open')
+    expect(received).toEqual(['hi'])
+    expect(r.lastEventId.value).toBe('5')
+    r.disconnect()
+    expect(r.connection.value).toBe('closed')
+  })
+
+  it('tracks id-only blocks and empty id resets on forge transport', async () => {
+    let controller!: ReadableStreamDefaultController<Uint8Array>
+    const body = new ReadableStream<Uint8Array>({ start(c) { controller = c } })
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, { headers: { 'Content-Type': 'text/event-stream' } })))
+    const onMessage = vi.fn()
+    const r = useEventStream({ url: '/sse', initialLastEventId: 'old', onMessage, reconnect: {}, autoDisconnectOnUnmount: false })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(captured).toBeNull()
+    expect(r.lastEventId.value).toBe('old')
+    for (const id of ['next', '']) {
+      controller.enqueue(new TextEncoder().encode(`id: ${id}\n\n`))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(r.lastEventId.value).toBe(id)
+      expect(onMessage).not.toHaveBeenCalled()
+    }
+    controller.enqueue(new TextEncoder().encode('id: data-id\ndata: hi\n\n'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(r.lastEventId.value).toBe('data-id')
+    controller.enqueue(new TextEncoder().encode('id:\ndata: reset\n\n'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(r.lastEventId.value).toBe('')
+    expect(onMessage).toHaveBeenCalledTimes(2)
+    r.disconnect()
+  })
+
+  it('keeps the 2s/5s/10s budget on forge transport unless reconnect is set', async () => {
+    const fetchMock = vi.fn().mockRejectedValue(new TypeError('offline'))
+    vi.stubGlobal('fetch', fetchMock)
+    const r = useEventStream({ url: '/sse', onMessage: () => {}, visibleOnly: true, autoDisconnectOnUnmount: false })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(r.connection.value).toBe('error')
+    await vi.advanceTimersByTimeAsync(17_000)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    r.disconnect()
+  })
+
+  it('reconnects without a budget with reconnect, and disconnects on unmount', async () => {
+    const fetchMock = vi.fn().mockRejectedValueOnce(new TypeError('offline')).mockResolvedValue(sse())
+    vi.stubGlobal('fetch', fetchMock)
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    let result: ReturnType<typeof useEventStream> | undefined
+    const wrapper = mount(
+      defineComponent({
+        setup() {
+          result = useEventStream({ url: '/sse', onMessage: () => {}, reconnect: { baseMs: 1000 } })
+          return () => null
+        },
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(1)
+    expect(result!.connection.value).toBe('open')
+    wrapper.unmount()
+    expect(result!.connection.value).toBe('closed')
+  })
+})

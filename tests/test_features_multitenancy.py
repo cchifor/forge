@@ -6,7 +6,8 @@ layer:
 - ``none`` (default): INERT — enables no fragments, changes no output. The
   golden-snapshot gate (``tests/test_golden_snapshots.py``) is the byte-exact
   guard; this file asserts the registry-level invariant.
-- ``shared_rls``: Postgres Row-Level Security (Python tier-1). Ships the
+- ``shared_rls``: Postgres Row-Level Security (Python and Go; the Go fragment
+  is covered by ``tests/test_features_multitenancy_go.py``). Ships the
   TenantResolver + GUC hook (RLS engine listener) + request middleware + an
   idempotent Alembic RLS migration.
 - ``schema_per_tenant`` / ``db_per_tenant``: KNOWN-but-DEFERRED. Validation
@@ -77,7 +78,7 @@ def _py_cfg(*, multitenancy: str = "none", **kw) -> ProjectConfig:
                 features=["items"],
             )
         ],
-        frontend=None,
+        frontends=[],
         options=options,
         **kw,
     )
@@ -87,7 +88,7 @@ def _cfg_lang(lang: BackendLanguage, multitenancy: str) -> ProjectConfig:
     return ProjectConfig(
         project_name="mt",
         backends=[BackendConfig(name="api", project_name="mt", language=lang, features=["items"])],
-        frontend=None,
+        frontends=[],
         options={"database.multitenancy": multitenancy},
     )
 
@@ -109,7 +110,7 @@ def test_multitenancy_option_registered() -> None:
     assert opt.default == "none"
     assert opt.options == ("none", "shared_rls", "schema_per_tenant", "db_per_tenant")
     assert opt.requires_database is True
-    assert opt.allowed_backends == (BackendLanguage.PYTHON,)
+    assert opt.allowed_backends == (BackendLanguage.PYTHON, BackendLanguage.GO)
 
 
 def test_multitenancy_enables_per_strategy() -> None:
@@ -117,7 +118,7 @@ def test_multitenancy_enables_per_strategy() -> None:
     # shared_rls + schema_per_tenant each map to their fragment; none + the
     # still-deferred db_per_tenant map to nothing.
     assert opt.enables == {
-        "shared_rls": (FRAGMENT_NAME,),
+        "shared_rls": (FRAGMENT_NAME, "multitenancy_rls_go"),
         "schema_per_tenant": (SCHEMA_FRAGMENT_NAME,),
     }
     assert "none" not in opt.enables
@@ -159,10 +160,12 @@ def test_none_is_inactive_value() -> None:
 def test_none_enables_nothing() -> None:
     from forge.capability_resolver import resolve
 
-    for lang in (BackendLanguage.PYTHON, BackendLanguage.NODE, BackendLanguage.RUST):
+    for lang in BackendLanguage:
         plan = resolve(_cfg_lang(lang, "none"))
         names = {rf.fragment.name for rf in plan.ordered}
-        assert FRAGMENT_NAME not in names, f"none must enable no fragment on {lang.value}"
+        assert not {n for n in names if n.startswith("multitenancy_")}, (
+            f"none must enable no fragment on {lang.value}"
+        )
 
 
 def test_shared_rls_on_python_resolves_fragment() -> None:
@@ -227,7 +230,7 @@ def test_default_value_does_not_trip_allowed_backends() -> None:
                 name="api", project_name="mt", language=BackendLanguage.NODE, features=["items"]
             )
         ],
-        frontend=None,
+        frontends=[],
         options={"database.multitenancy": "none"},
         option_origins={"database.multitenancy": "default"},
     )
@@ -338,11 +341,12 @@ def test_render_lands_rls_files_and_injections(tmp_path: Path) -> None:
                 name="api", project_name="mtr", language=BackendLanguage.PYTHON, features=["items"]
             )
         ],
-        frontend=None,
+        frontends=[],
         options={
             "database.multitenancy": "shared_rls",
             "database.tenant_resolution": "header",
             "database.tenant_header_name": "X-Org-ID",
+            "database.allow_unverified_tenant": True,
         },
     )
     root = Path(generate(cfg, quiet=True, dry_run=True))
@@ -391,7 +395,7 @@ def test_shared_rls_excludes_tenant_management_service_backend(tmp_path: Path) -
                 features=["items"],
             ),
         ],
-        frontend=None,
+        frontends=[],
         options={"database.multitenancy": "shared_rls"},
     )
     root = Path(generate(cfg, quiet=True, dry_run=True))
@@ -421,7 +425,7 @@ def test_render_default_none_no_tenancy_files(tmp_path: Path) -> None:
                 name="api", project_name="mtn", language=BackendLanguage.PYTHON, features=["items"]
             )
         ],
-        frontend=None,
+        frontends=[],
         options={},  # database.multitenancy defaults to none
     )
     root = Path(generate(cfg, quiet=True, dry_run=True))
@@ -544,10 +548,11 @@ def test_render_lands_schema_files_and_injections(tmp_path: Path) -> None:
                 name="api", project_name="mts", language=BackendLanguage.PYTHON, features=["items"]
             )
         ],
-        frontend=None,
+        frontends=[],
         options={
             "database.multitenancy": "schema_per_tenant",
             "database.tenant_resolution": "subdomain",
+            "database.allow_unverified_tenant": True,
         },
     )
     root = Path(generate(cfg, quiet=True, dry_run=True))
@@ -605,13 +610,16 @@ def test_fragments_ship_postgres_integration_tests() -> None:
     assert "must NOT see tenant A's row" in schema_it  # the isolation assertion
     assert "TEST_DATABASE_URL" in schema_it and "skipif" in schema_it
 
-    rls_it = (_fragment_root() / "tests/integration/test_tenant_isolation_pg.py").read_text(
-        encoding="utf-8"
-    )
+    rls_it = (
+        _fragment_root() / "tests/integration/test_tenant_isolation_pg.py.jinja"
+    ).read_text(encoding="utf-8")
     assert "current_setting('app.current_tenant'" in rls_it
     assert "RLS leak" in rls_it
-    # RLS can't be validated as a SUPERUSER/BYPASSRLS role — skip in that case.
+    # RLS can't be validated as a SUPERUSER/BYPASSRLS role — the test creates a
+    # role RLS applies to, and fails rather than skips under the startup guard.
     assert "rolsuper OR rolbypassrls" in rls_it
+    assert "NOBYPASSRLS" in rls_it
+    assert "REQUIRE_ISOLATION_TEST" in rls_it and "pytest.fail" in rls_it
 
 
 def test_matrix_covers_schema_per_tenant_token_claim() -> None:
@@ -669,7 +677,7 @@ def test_shared_rls_composes_with_auth_provider(provider: str, keycloak: bool) -
                 name="api", project_name="mt", language=BackendLanguage.PYTHON, features=["items"]
             )
         ],
-        frontend=None,
+        frontends=[],
         include_keycloak=keycloak,
         options={
             "database.multitenancy": "shared_rls",

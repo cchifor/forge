@@ -1,0 +1,37 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "esModuleInterop": true,
+{%- if ui_kit == 'nuxt-ui' %}
+    "skipLibCheck": true,
+    "paths": {
+      "#build/ui": ["./node_modules/.nuxt-ui/ui"]
+    }
+{%- else %}
+    "skipLibCheck": true
+{%- endif %}
+  },
+  "include": [
+    "vite.config.ts",
+{%- if dev_server %}
+    "vite.dev.config.ts",
+{%- endif %}
+{%- if ui_kit == 'nuxt-ui' %}
+    "src/custom/theme/nuxt-ui.config.ts",
+{%- else %}
+    "tailwind.config.ts",
+{%- endif %}
+    "openapi-ts.config.ts",
+    "eslint.config.js"
+  ]
+}

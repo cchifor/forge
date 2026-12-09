@@ -22,6 +22,7 @@ class BackendLanguage(Enum):
     PYTHON = "python"
     NODE = "node"
     RUST = "rust"
+    GO = "go"
 
 
 # Plugin-registered backend language values. Keyed by the wire value
@@ -86,7 +87,7 @@ def resolve_backend_language(value: str) -> BackendLanguage | _PluginLanguage:
 
 def available_backend_languages() -> list[str]:
     """Wire values of every backend language forge can generate right now —
-    the three built-ins plus any a plugin has registered via
+    the built-ins plus any a plugin has registered via
     :meth:`forge.api.ForgeAPI.add_backend`.
 
     Read at call time (not import time) so the CLI's ``--backend-language``
@@ -157,6 +158,12 @@ def _rust_toolchain_factory() -> Any:
     return RUST_TOOLCHAIN
 
 
+def _go_toolchain_factory() -> Any:
+    from forge.toolchains.go import GO_TOOLCHAIN  # noqa: PLC0415
+
+    return GO_TOOLCHAIN
+
+
 # BACKEND_REGISTRY keys are either real ``BackendLanguage`` members or
 # ``_PluginLanguage`` sentinels — both share the ``.value`` attribute so
 # downstream code can treat them uniformly.
@@ -165,7 +172,8 @@ BACKEND_REGISTRY: dict[BackendLanguage | _PluginLanguage, BackendSpec] = {
         template_dir="services/python-service-template",
         display_label="Python (FastAPI)",
         version_field="python_version",
-        version_choices=("3.13", "3.12", "3.11"),
+        # The template's Copier prompt offers these, and Copier refuses any other.
+        version_choices=("3.13", "3.14"),
         toolchain=_python_toolchain_factory(),
         version="1.0.0",
     ),
@@ -173,7 +181,8 @@ BACKEND_REGISTRY: dict[BackendLanguage | _PluginLanguage, BackendSpec] = {
         template_dir="services/node-service-template",
         display_label="Node.js (Fastify)",
         version_field="node_version",
-        version_choices=("22", "20", "18"),
+        # The template's toolchain (vitest 5) runs on ^22.12, ^24 and >=26.
+        version_choices=("26", "24", "22"),
         toolchain=_node_toolchain_factory(),
         version="1.0.0",
     ),
@@ -185,7 +194,83 @@ BACKEND_REGISTRY: dict[BackendLanguage | _PluginLanguage, BackendSpec] = {
         toolchain=_rust_toolchain_factory(),
         version="1.0.0",
     ),
+    BackendLanguage.GO: BackendSpec(
+        template_dir="services/go-service-template",
+        display_label="Go (chi)",
+        version_field="go_version",
+        version_choices=("1.27", "1.26"),
+        toolchain=_go_toolchain_factory(),
+        version="1.0.0",
+    ),
 }
+
+# A Go service's module path is its name, so a name equal to a top-level
+# standard-library package ("log", "net", ...) makes every import ambiguous.
+GO_RESERVED_MODULE_NAMES: frozenset[str] = frozenset(
+    {
+        "archive",
+        "bufio",
+        "builtin",
+        "bytes",
+        "cmd",
+        "cmp",
+        "compress",
+        "container",
+        "context",
+        "crypto",
+        "database",
+        "debug",
+        "embed",
+        "encoding",
+        "errors",
+        "expvar",
+        "flag",
+        "fmt",
+        "go",
+        "hash",
+        "html",
+        "image",
+        "index",
+        "internal",
+        "io",
+        "iter",
+        "log",
+        "maps",
+        "math",
+        "mime",
+        "net",
+        "os",
+        "path",
+        "plugin",
+        "reflect",
+        "regexp",
+        "runtime",
+        "slices",
+        "sort",
+        "strconv",
+        "strings",
+        "structs",
+        "sync",
+        "syscall",
+        "testing",
+        "text",
+        "time",
+        "unicode",
+        "unique",
+        "unsafe",
+        "uuid",
+        "vendor",
+        "weak",
+    }
+)
+
+
+class _DefaultFeatures(list):
+    """The features of a backend whose configuration names none, told apart from an explicit list."""
+
+
+def _default_features() -> list[str]:
+    return _DefaultFeatures(["items"])
 
 
 @dataclass
@@ -196,10 +281,12 @@ class BackendConfig:
     project_name: str = ""
     language: BackendLanguage = BackendLanguage.PYTHON
     description: str = "A microservice"
-    features: list[str] = field(default_factory=lambda: ["items"])
+    # Omitted: ["items"], or none for an app template that owns no database (resolved in __post_init__).
+    features: list[str] = field(default_factory=_default_features)
     python_version: str = "3.13"
-    node_version: str = "22"
+    node_version: str = "26"
     rust_edition: str = "2024"
+    go_version: str = "1.27"
     server_port: int = 5000
     # Application-template variant — the backend analogue of
     # FrontendConfig.layout. Selects the Copier service shape via
@@ -222,10 +309,31 @@ class BackendConfig:
     # validation (each name must be a real backend) lives in ProjectConfig.
     depends_on: list[str] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        self._resolve_default_features()
+
+    def _resolve_default_features(self) -> None:
+        # Omitted features stay marked as the default, so a template set later
+        # (dataclasses.replace, an assignment) gets its own default too.
+        if isinstance(self.features, _DefaultFeatures):
+            self.features = _DefaultFeatures(["items"] if self._uses_database() else [])
+
+    def _uses_database(self) -> bool:
+        # Local import: forge.backend_app_templates imports BackendLanguage from this package.
+        from forge.backend_app_templates import backend_uses_database  # noqa: PLC0415
+
+        return backend_uses_database(self.language, self.app_template)
+
     def validate(self) -> None:
+        self._resolve_default_features()
         validate_port(self.server_port, f"Backend '{self.name}' port")
         if not re.match(r"^[a-z][a-z0-9_-]*$", self.name):
             raise ValueError(f"Backend name '{self.name}' must be lowercase kebab/snake case.")
+        if self.language == BackendLanguage.GO and self.name in GO_RESERVED_MODULE_NAMES:
+            raise ValueError(
+                f"Go backend name '{self.name}' is a Go standard-library package; "
+                "it would make the service's module imports ambiguous. Choose another name."
+            )
         for dep in self.depends_on:
             if not re.match(r"^[a-z][a-z0-9_-]*$", dep):
                 raise ValueError(
@@ -236,6 +344,13 @@ class BackendConfig:
                 raise ValueError(f"Backend '{self.name}' cannot depend on itself.")
         if self.features:
             validate_features(self.features)
+        # A CRUD feature is a table, its API and the frontend's pages for it: a template without a
+        # database would publish pages for an API it does not serve.
+        if self.features and not self._uses_database():
+            raise ValueError(
+                f"Backend '{self.name}' uses the '{self.app_template}' app template, which owns no "
+                "database, so it serves no CRUD features; leave `features` out."
+            )
         # The chosen application template must be a registered variant for
         # this language. Local import avoids a config<->backend_app_templates
         # import cycle (the latter imports BackendLanguage from this package).

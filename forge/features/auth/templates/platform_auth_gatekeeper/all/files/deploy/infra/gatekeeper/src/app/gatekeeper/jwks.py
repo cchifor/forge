@@ -17,8 +17,9 @@ from typing import Any
 import jwt
 
 from app.gatekeeper.config import get_settings
-from app.gatekeeper.helpers import JWTPayload
+from app.gatekeeper.helpers import JWTPayload, public_realm_url
 from app.gatekeeper.http_client import get_http_client, with_retry
+from app.gatekeeper.organizations import with_tenant
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,7 @@ async def verify_token(
     allow_expired: bool = False,
     issuer_url: str | None = None,
     client_id: str | None = None,
+    managed: bool = False,
 ) -> JWTPayload:
     """
     Validate an access-token JWT against the tenant's JWKS.
@@ -113,10 +115,15 @@ async def verify_token(
         If ``True``, ``jwt.ExpiredSignatureError`` is **not** caught so
         the caller can handle the refresh flow.
     issuer_url:
-        Per-tenant issuer URL from TMS.  Falls back to static config.
+        Per-tenant issuer URL from TMS.  Falls back to static config. Keys
+        come from it; the ``iss`` must be its :func:`public_realm_url`.
     client_id:
         Per-tenant OIDC client ID for audience validation.  Falls back
         to static config.
+    managed:
+        ``TenantConfig.managed``: the host has a TMS ``tenant-route``, whose
+        realm carries the tenant in its own claim, so the tenant source is
+        not applied.
 
     Returns
     -------
@@ -157,7 +164,9 @@ async def verify_token(
         key=key,
         algorithms=["RS256"],
         audience=client_id or cfg.gatekeeper_client_id,
-        issuer=issuer_url or f"{cfg.keycloak_base_url}/{tenant}",
+        issuer=public_realm_url(tenant, issuer_url),
         options=options,  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
     )  # ty:ignore[invalid-assignment]
-    return payload
+    # Every Keycloak user token passes through here, so this is where the
+    # tenant source (TENANT_SOURCE) sets the tenant claim.
+    return with_tenant(payload, managed=managed)  # type: ignore[return-value]  # ty:ignore[invalid-return-type]

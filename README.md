@@ -9,15 +9,15 @@
 [![license](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 [![platform](https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-lightgrey?style=flat-square)](https://github.com/cchifor/forge)
 [![ci](https://img.shields.io/github/actions/workflow/status/cchifor/forge/ci.yml?branch=main&label=ci&style=flat-square)](https://github.com/cchifor/forge/actions/workflows/ci.yml)
-[![backends](https://img.shields.io/badge/backends-3-informational?style=flat-square)](docs/FEATURES.md)
+[![backends](https://img.shields.io/badge/backends-4-informational?style=flat-square)](docs/FEATURES.md)
 [![frontends](https://img.shields.io/badge/frontends-3-informational?style=flat-square)](docs/FEATURES.md)
-[![options](https://img.shields.io/badge/options-64-informational?style=flat-square)](docs/FEATURES.md)
+[![options](https://img.shields.io/badge/options-70-informational?style=flat-square)](docs/FEATURES.md)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat-square)](CONTRIBUTING.md)
 
 </div>
 
 Forge composes application source from configuration, templates, feature fragments,
-and schemas. It generates Python, Node/TypeScript, or Rust services with an optional
+and schemas. It generates Python, Node/TypeScript, Rust, or Go services with an optional
 Vue, Svelte, or Flutter frontend, then records how that source can be validated and
 updated. Generated applications run independently of the Forge CLI.
 
@@ -35,7 +35,7 @@ migration details.
 
 | Area | Capabilities |
 | --- | --- |
-| Services | Python/FastAPI, Node/Fastify, Rust/Axum; application scaffolds, CRUD entities, native tests, and Dockerfiles |
+| Services | Python/FastAPI, Node/Fastify, Rust/Axum, Go/net/http with chi; application scaffolds, CRUD entities, native tests, and Dockerfiles |
 | Frontends | Vue, Svelte, Flutter, or no frontend; selectable layouts, API clients, and optional chat/canvas features |
 | Platform topologies | Monolithic, microservices, headless API, and multitenant SaaS presets |
 | Data and identity | PostgreSQL, schema-generated types, migrations where supported, Gatekeeper/Keycloak auth, service delegation, and tenant isolation |
@@ -128,7 +128,7 @@ forge --doctor
 The [installation guide](docs/guides/getting-started.md#install-and-inspect) also
 covers the bootstrap installer. Pin a release or commit for reproducible team
 installations. Docker and Compose v2 run the development stack; local generation
-and tests may also need the selected Node, Rust, or Flutter toolchains.
+and tests may also need the selected Node, Rust, Go, or Flutter toolchains.
 
 ### Generate and run
 
@@ -181,7 +181,9 @@ shop/
 ```
 
 Selected features add infrastructure, schema output, shared packages, or SDKs at
-project or service scope. Continue with [getting started](docs/guides/getting-started.md)
+project or service scope. Several backends and several frontends are lists in
+the same file: see [`multi-backend.yaml`](multi-backend.yaml) and
+[`multi-frontend.yaml`](multi-frontend.yaml). Continue with [getting started](docs/guides/getting-started.md)
 and [customization](docs/guides/customization.md).
 
 ## Platform presets
@@ -225,6 +227,8 @@ as `requirements.yaml`, then run:
 forge --recommend requirements.yaml --json > recommendation.json
 ```
 
+Go is a candidate in every decision but no workload prefers it by default; it
+wins through `existing_stack`, `team_languages`, or an explicit `language`.
 Results include reasons, alternatives, rejected candidates, and configurations
 for planning. Existing runtimes, team skills, required libraries, and supported
 adapters affect the choice; a remote LLM call does not require Python. These
@@ -368,8 +372,8 @@ migration requirements live in [CHANGELOG.md](CHANGELOG.md) and [UPGRADING.md](U
 | Implemented area | Validation and detail |
 | --- | --- |
 | Auth-stack rebuild | Gatekeeper authority, BFF sessions, internal ES256 tokens, service delegation; [auth contract](docs/auth-architecture.md) |
-| Cross-SDK parity contract | Python/Node/Rust authentication behavior checked by [contract tests](tests/contract/auth_sdk_parity/) |
-| Generated-code gates | Windows/Linux policy checks and selected Python, Node, Rust, Vue, and Svelte native configurations in [CI](.github/workflows/generated-quality.yml) |
+| Cross-SDK parity contract | Python/Node/Rust/Go authentication behavior checked by [contract tests](tests/contract/auth_sdk_parity/) |
+| Generated-code gates | Windows/Linux policy checks and selected Python, Node, Rust, Go, Vue, and Svelte native configurations in [CI](.github/workflows/generated-quality.yml) |
 | Generator and rendered projects | OS tests, generation/toolchain matrices, Compose smoke, and round-trip lanes; [validation matrix](docs/operations/validation-matrix.md) |
 
 **`auth.mode`** selects the auth architecture supported by the chosen configuration;
@@ -377,7 +381,7 @@ use the [1.2 upgrade guide](UPGRADING.md#11--12--auth-stack-rebuild-unreleased)
 when migrating from the older Keycloak-direct model.
 
 The [capability limits](docs/reference/limitations.md) are part of the platform
-contract. OpenAI adapters exist for Python/Node/Rust; Anthropic, Ollama, Bedrock,
+contract. OpenAI adapters exist for Python/Node/Rust/Go; Anthropic, Ollama, Bedrock,
 RAG, and platform MCP adapters currently target Python. Feature and component
 parity varies. Browser quality tests do not establish a complete deployed
 login/tenant journey. Flutter's LCOV adapter exists, but native device/E2E coverage was not

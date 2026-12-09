@@ -1,7 +1,7 @@
 """Async/background-work fragments — off-thread job processing.
 
 ``background_tasks`` ships a per-backend job queue: TaskIQ on Python,
-BullMQ on Node, Apalis on Rust — all backed by Redis so the
+BullMQ on Node, Apalis on Rust, asynq on Go — all backed by Redis so the
 ``capabilities=("redis",)`` registration triggers a Redis sidecar in
 docker-compose.
 
@@ -20,6 +20,10 @@ from forge.fragments._spec import Fragment, FragmentImplSpec
 
 _TEMPLATES = Path(__file__).resolve().parent / "templates"
 
+_GO_ASYNQ = "github.com/hibiken/asynq@v0.26.0"
+# Test-only: the Go suites fall back to miniredis when REDIS_URL is unset.
+_GO_MINIREDIS = "github.com/alicebob/miniredis/v2@v2.40.0"
+
 
 def _impl(name: str, lang: str) -> str:
     return str(_TEMPLATES / name / lang)
@@ -30,6 +34,7 @@ def register_all(api: ForgeAPI) -> None:
         Fragment(
             name="background_tasks",
             capabilities=("redis",),
+            excluded_app_templates=("http-service",),  # stateless: no worker or queue
             implementations={
                 BackendLanguage.PYTHON: FragmentImplSpec(
                     fragment_dir=_impl("background_tasks", "python"),
@@ -46,7 +51,12 @@ def register_all(api: ForgeAPI) -> None:
                 ),
                 BackendLanguage.RUST: FragmentImplSpec(
                     fragment_dir=_impl("background_tasks", "rust"),
-                    dependencies=("apalis@0.7.4", "apalis-redis@0.7.4"),
+                    dependencies=("apalis@1.2.0", "apalis-redis@1.1.1"),
+                    env_vars=(("TASKIQ_BROKER_URL", "redis://redis:6379/2"),),
+                ),
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("background_tasks", "go"),
+                    dependencies=(_GO_ASYNQ, _GO_MINIREDIS),
                     env_vars=(("TASKIQ_BROKER_URL", "redis://redis:6379/2"),),
                 ),
             },
@@ -61,6 +71,7 @@ def register_all(api: ForgeAPI) -> None:
             # covered, auto-derivation tags this as tier 1 cross-backend
             # parity. The explicit ``parity_tier=2`` override that used to
             # live here is dropped now that the Rust impl has landed.
+            excluded_app_templates=("http-service",),  # stateless: no queue of its own
             implementations={
                 BackendLanguage.PYTHON: FragmentImplSpec(
                     fragment_dir=_impl("queue_port", "python"),
@@ -81,6 +92,9 @@ def register_all(api: ForgeAPI) -> None:
                         'serde_json = "1.0.151"',
                         'thiserror = "2.0.21"',
                     ),
+                ),
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("queue_port", "go"),
                 ),
             },
         )
@@ -114,6 +128,7 @@ def register_all(api: ForgeAPI) -> None:
             # language-specific by design", not "feature is Python-only".
             depends_on=("queue_port",),
             capabilities=("redis",),
+            excluded_app_templates=("http-service",),  # follows queue_port
             implementations={
                 BackendLanguage.NODE: FragmentImplSpec(
                     fragment_dir=_impl("queue_bullmq", "node"),
@@ -141,13 +156,29 @@ def register_all(api: ForgeAPI) -> None:
                     # serde_json/thiserror come in via the queue_port/rust
                     # impl this fragment depends on.
                     dependencies=(
-                        "apalis@0.7.4",
-                        "apalis-redis@0.7.4",
+                        "apalis@1.2.0",
+                        "apalis-redis@1.1.1",
                         'async-stream = "0.3.6"',
-                        'chrono = "0.4.45"',
                         'tokio = { version = "1.53.2", features = ["sync", "time"] }',
                         'uuid = { version = "1.27.0", features = ["v4"] }',
                     ),
+                    env_vars=(("TASKIQ_BROKER_URL", "redis://redis:6379/2"),),
+                ),
+            },
+        )
+    )
+
+    api.add_fragment(
+        Fragment(
+            name="queue_asynq",
+            # Asynq adapter for Go, the counterpart of queue_bullmq (Node) and
+            # queue_apalis (Rust): language-specific by design (RFC-012).
+            depends_on=("queue_port",),
+            capabilities=("redis",),
+            implementations={
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("queue_asynq", "go"),
+                    dependencies=(_GO_ASYNQ, _GO_MINIREDIS),
                     env_vars=(("TASKIQ_BROKER_URL", "redis://redis:6379/2"),),
                 ),
             },

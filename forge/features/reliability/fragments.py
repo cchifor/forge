@@ -1,8 +1,8 @@
 """Reliability fragments — DB connection pools + circuit breakers.
 
 These wrap the per-backend persistence + outbound-HTTP layers with
-production-shape defaults: pool sizing for SQLAlchemy/Prisma/sqlx,
-circuit breaker thresholds for Purgatory/Opossum.
+production-shape defaults: pool sizing for SQLAlchemy/Prisma/sqlx/pgx,
+circuit breaker thresholds for Purgatory/Opossum and the Rust/Go breakers.
 """
 
 from __future__ import annotations
@@ -25,8 +25,9 @@ def register_all(api: ForgeAPI) -> None:
         Fragment(
             name="reliability_connection_pool",
             # Injects pool kwargs into the crud-service session factory; the
-            # worker variant owns its own DB wiring (src/worker/, no src/app).
-            excluded_app_templates=("worker",),
+            # worker variant owns its own DB wiring (src/worker/, no src/app)
+            # and http-service has no database (no src/lib/prisma.ts).
+            excluded_app_templates=("worker", "http-service"),
             implementations={
                 BackendLanguage.PYTHON: FragmentImplSpec(
                     fragment_dir=_impl("reliability_connection_pool", "python"),
@@ -53,6 +54,14 @@ def register_all(api: ForgeAPI) -> None:
                         ("SQLX_IDLE_TIMEOUT_SECS", "600"),
                     ),
                 ),
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("reliability_connection_pool", "go"),
+                    env_vars=(
+                        ("PGX_MIN_CONNECTIONS", "2"),
+                        ("PGX_CONNECT_TIMEOUT_SECS", "10"),
+                        ("PGX_IDLE_TIMEOUT_SECS", "600"),
+                    ),
+                ),
             },
         )
     )
@@ -71,7 +80,9 @@ def register_all(api: ForgeAPI) -> None:
                 ),
                 BackendLanguage.NODE: FragmentImplSpec(
                     fragment_dir=_impl("reliability_circuit_breaker", "node"),
-                    dependencies=("opossum@10.0.0",),
+                    # opossum ships no types; without them the strict tsconfig
+                    # stops ``tsc`` (and the image build) with TS7016.
+                    dependencies=("opossum@10.0.0", "@types/opossum@8.1.9"),
                     env_vars=(
                         ("CIRCUIT_BREAKER_TIMEOUT_MS", "10000"),
                         ("CIRCUIT_BREAKER_ERROR_THRESHOLD_PCT", "50"),
@@ -85,20 +96,33 @@ def register_all(api: ForgeAPI) -> None:
                         ("CIRCUIT_BREAKER_RESET_TIMEOUT", "30"),
                     ),
                 ),
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("reliability_circuit_breaker", "go"),
+                    env_vars=(
+                        ("CIRCUIT_BREAKER_THRESHOLD", "5"),
+                        ("CIRCUIT_BREAKER_RESET_TIMEOUT", "30"),
+                    ),
+                ),
             },
         )
     )
 
     # Resilient S2S HTTP base client (retry + circuit breaker + OAuth2 CC +
-    # correlation/identity propagation). Python-only, files-only fragment —
-    # subclassed by the user. httpx is already a service dependency, so no
-    # extra dep is declared. Off-by-default via ``reliability.service_client``.
+    # correlation/identity propagation). Files-only fragment — subclassed
+    # (Python) or configured (Go) by the user. httpx is already a service
+    # dependency, so no extra dep is declared. Off-by-default via
+    # ``reliability.service_client``. Go reuses internal/circuitbreaker and
+    # the platform-auth-go S2SClient when those fragments are in the plan.
     api.add_fragment(
         Fragment(
             name="reliability_service_client",
             implementations={
                 BackendLanguage.PYTHON: FragmentImplSpec(
                     fragment_dir=_impl("reliability_service_client", "python"),
+                ),
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("reliability_service_client", "go"),
+                    reads_options=("auth.mode", "reliability.circuit_breaker"),
                 ),
             },
         )
@@ -120,6 +144,7 @@ def register_all(api: ForgeAPI) -> None:
     api.add_fragment(
         Fragment(
             name="cache_port",
+            excluded_app_templates=("http-service",),  # stateless: no cache of its own
             implementations={
                 BackendLanguage.PYTHON: FragmentImplSpec(
                     fragment_dir=_impl("cache_port", "python"),
@@ -138,6 +163,9 @@ def register_all(api: ForgeAPI) -> None:
                         'thiserror = "2.0.21"',
                     ),
                 ),
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("cache_port", "go"),
+                ),
             },
         )
     )
@@ -146,6 +174,7 @@ def register_all(api: ForgeAPI) -> None:
         Fragment(
             name="cache_memory",
             depends_on=("cache_port",),
+            excluded_app_templates=("http-service",),  # follows cache_port
             implementations={
                 BackendLanguage.PYTHON: FragmentImplSpec(
                     fragment_dir=_impl("cache_memory", "python"),
@@ -163,6 +192,10 @@ def register_all(api: ForgeAPI) -> None:
                     ),
                     env_vars=(("CACHE_MEMORY_MAX_ENTRIES", "1024"),),
                 ),
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("cache_memory", "go"),
+                    env_vars=(("CACHE_MEMORY_MAX_ENTRIES", "1024"),),
+                ),
             },
         )
     )
@@ -172,6 +205,7 @@ def register_all(api: ForgeAPI) -> None:
             name="cache_redis",
             depends_on=("cache_port",),
             capabilities=("redis",),
+            excluded_app_templates=("http-service",),  # follows cache_port
             implementations={
                 BackendLanguage.PYTHON: FragmentImplSpec(
                     fragment_dir=_impl("cache_redis", "python"),
@@ -188,6 +222,15 @@ def register_all(api: ForgeAPI) -> None:
                     dependencies=(
                         'redis = { version = "1.7.1", features = ["tokio-comp"] }',
                         'tokio = { version = "1.53.2", features = ["sync"] }',
+                    ),
+                    env_vars=(("CACHE_REDIS_URL", "redis://redis:6379/3"),),
+                ),
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("cache_redis", "go"),
+                    # miniredis backs the generated unit tests.
+                    dependencies=(
+                        "github.com/redis/go-redis/v9@v9.23.0",
+                        "github.com/alicebob/miniredis/v2@v2.40.0",
                     ),
                     env_vars=(("CACHE_REDIS_URL", "redis://redis:6379/3"),),
                 ),

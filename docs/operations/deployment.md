@@ -31,13 +31,16 @@ path. Tenant quotas are generated; per-key quotas require additional policy.
 Validate [S2S](../guides/service-to-service.md) and [API-key](../guides/api-keys.md)
 allowed/denied journeys, including attempts to bypass ingress, before release.
 
-OIDC verification requires the exact issuer advertised by Keycloak. Configure a
-canonical issuer URL reachable by both browsers and Gatekeeper; if setting
-`KC_HOSTNAME`, align the tenant route's `issuer_url` (or the fallback
-`KEYCLOAK_BASE_URL/<realm>`) with its discovery document. Do not disable issuer
-verification to accommodate separate internal/public hostnames. The default
-Compose uses `http://keycloak:8080/realms/app` inside its network; browser-facing
-DNS/ingress and auth/callback routes still require deliberate configuration.
+OIDC verification requires the exact issuer advertised by Keycloak. The default
+Compose uses `http://keycloak:8080/realms/app` inside its network; a browser on
+the host reaches it only after deliberate DNS/ingress configuration.
+Where browsers reach Keycloak at another URL (Kubernetes: `https://auth.<host>`),
+set Keycloak's `KC_HOSTNAME` to it and Gatekeeper's `KEYCLOAK_PUBLIC_BASE_URL` to
+its `/realms`. Sign-in and sign-out redirects and the expected issuer use that
+URL; token, JWKS and Admin API calls keep the in-cluster `KEYCLOAK_BASE_URL`. A
+tenant route's `issuer_url` under `KEYCLOAK_BASE_URL` maps the same way, any
+other is used as given. Without `KC_HOSTNAME`, Keycloak names the sign-in's host
+as issuer and refuses the in-cluster refresh. Do not disable issuer verification.
 
 The generated default realm, Gatekeeper `KEYCLOAK_ADMIN_REALM`, and realm-sync
 target are all `app`. Despite its name, Gatekeeper uses this setting for the
@@ -60,7 +63,7 @@ secret checks.
 | Variable | How to generate | Notes |
 | --- | --- | --- |
 | `ENV` | Set to `production` | Controls fail-closed behavior for secrets |
-| `APP__SECURITY__SECRET_KEY` | `python -c "import secrets; print(secrets.token_hex(32))"` | Python application security setting, bound via `APP__`. Check the generated validator and selected auth mode; Node/Rust have their own schemas. |
+| `APP__SECURITY__SECRET_KEY` | `python -c "import secrets; print(secrets.token_hex(32))"` | Python application security setting, bound via `APP__`. Check the generated validator and selected auth mode; Node/Rust/Go have their own schemas. |
 
 ### Auth-enabled projects (Gatekeeper)
 
@@ -68,9 +71,9 @@ secret checks.
 | --- | --- | --- |
 | `GATEKEEPER_CLIENT_SECRET` | Random string, 32+ chars | Must not be empty or `super-secret-string` |
 | `COOKIE_SECURE` | `true` | Defaults to `true`; set `false` only for non-HTTPS dev envs |
-| `SESSION_FERNET_KEY` | `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` | Required for BFF session encryption |
-| `DELEGATION_GRANT_FERNET_KEY` | Same as above | Required for delegation grants |
-| `SIGNING_KEY_DIR` | Path to directory containing `.pem` files | Gatekeeper keygen init-container creates these |
+| `SESSION_FERNET_KEY` | `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` | Required for BFF session encryption. The per-service `gatekeeper` chart generates it when left empty and keeps it across upgrades through `lookup`. Rendered without cluster access (`helm template`, Argo CD), it is regenerated on every render and sessions are lost: set it there (Flux's helm-controller installs for real, so `lookup` works) |
+| `DELEGATION_GRANT_FERNET_KEY` | Same as above | Required for delegation grants. Generated like `SESSION_FERNET_KEY` |
+| `SIGNING_KEY_DIR` | Path to directory containing `.pem` files | Compose: the keygen one-shot creates `active.pem`. The per-service `gatekeeper` chart mounts its `gatekeeper-signing` Secret there (an ES256 `active.pem` generated at install and kept like the Fernet keys, so every replica signs with one key) or `signingKeys.existingSecret`; set the latter where the chart renders without cluster access |
 
 ### MCP-enabled projects
 
@@ -93,7 +96,7 @@ Before going live, verify:
 - [ ] Redis is accessible via `REDIS_URL`
 - [ ] Database credentials use least-privilege runtime roles and tenant-isolation tests pass
 - [ ] Health check endpoints (`/api/v1/health/live`, `/api/v1/health/ready`) are monitored
-- [ ] Body size limits are appropriate for your workload (Python: `audit.max_body_size`, Node/Rust: 1MB default)
+- [ ] Body size limits are appropriate for your workload (Python: `audit.max_body_size`, Node/Rust/Go: 1MB default)
 
 ## Key Rotation
 
@@ -226,6 +229,12 @@ backend owns its own database (so migrations never collide). If you point
 multiple backends at a single shared database, give those Jobs distinct
 ascending `helm.sh/hook-weight`s so Helm serialises them.
 
+Rust and Go Jobs run `/app/migrate` from the backend image. The Go binary also
+takes `status` and `version`, which only read the database and do not wait for a
+running migration, and `down` (roll back the most recently applied migration);
+see the service's `OPERATIONS.md`, which also covers row-level security for
+`database.multitenancy=shared_rls`.
+
 ### Ingress
 
 A standard `networking.k8s.io/v1` Ingress routes `/api/<backend>` to each
@@ -256,6 +265,6 @@ Generated projects include:
 
 See [known-issues.md](../reference/limitations.md) for the full list. Key production-relevant items:
 
-- PII redaction is Python-only (Node/Rust backends don't filter sensitive data from logs)
+- PII redaction is available on Python and Go (Node/Rust backends don't filter sensitive data from logs)
 - Vector store adapters are Python-only
 - Admin panel has no RBAC — all authenticated users see all models

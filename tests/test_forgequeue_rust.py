@@ -190,9 +190,18 @@ def test_adapter_implements_queue_port() -> None:
 
 
 def test_adapter_uses_apalis_native_schedule() -> None:
-    """The port's ``delay_seconds`` maps to Apalis's native schedule."""
+    """The port's ``delay_seconds`` maps to Apalis's native schedule: a
+    task's ``run_at``, set through ``TaskBuilder::run_after``."""
     body = _adapter_body()
-    assert "schedule" in body
+    assert ".run_after(" in body
+    assert ".push_task(" in body
+
+
+def test_adapter_worker_polls_on_an_interval() -> None:
+    """apalis 1.x parks a worker after an empty fetch until something wakes
+    it; without an interval, jobs pushed from elsewhere and retries or delays
+    falling due would wait for the next unrelated wake-up."""
+    assert ".poll_with_interval(" in _adapter_body()
 
 
 def test_adapter_handles_nack_requeue_and_dlq() -> None:
@@ -221,7 +230,7 @@ def _rust_project(options: dict[str, object] | None = None) -> ProjectConfig:
                 server_port=5000,
             )
         ],
-        frontend=None,
+        frontends=[],
         options=options or {},
     )
 
@@ -237,7 +246,7 @@ def _python_project(options: dict[str, object] | None = None) -> ProjectConfig:
                 server_port=5000,
             )
         ],
-        frontend=None,
+        frontends=[],
         options=options or {},
     )
 
@@ -284,7 +293,7 @@ def test_resolver_targets_only_rust_backend_in_mixed_project() -> None:
                 name="rust", project_name="P", language=BackendLanguage.RUST, server_port=5002
             ),
         ],
-        frontend=None,
+        frontends=[],
         options={"queue.backend": "apalis"},
     )
     plan = resolve(config)
@@ -316,7 +325,7 @@ def test_three_backend_project_with_apalis_targets_only_rust() -> None:
                 name="rust", project_name="P", language=BackendLanguage.RUST, server_port=5003
             ),
         ],
-        frontend=None,
+        frontends=[],
         options={"queue.backend": "apalis"},
     )
     plan = resolve(config)

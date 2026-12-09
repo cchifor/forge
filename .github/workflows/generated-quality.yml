@@ -18,7 +18,9 @@ env:
   # registry snapshot, so an upstream release cannot turn this required check
   # red without a commit. Scheduled and manual runs resolve against the live
   # registry. Advance the snapshot as the maintainer runbook describes.
-  FORGE_NPM_SNAPSHOT: '2026-10-18T00:00:00Z'
+  # No lane renders the AI chat. A lane that does needs a snapshot after
+  # 2026-11-22T14:32Z: the chat requires dompurify ^3.5.0, published then.
+  FORGE_NPM_SNAPSHOT: '2026-10-29T13:00:00Z'
 jobs:
   policy:
     strategy:
@@ -59,7 +61,40 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [python, node, rust, vue, svelte]
+        language: [python, node, rust, go, vue, svelte]
+        kit: [default]
+        include:
+          # The Vue template on Nuxt UI (ADR-011): the first consumer's shape,
+          # auth on, chat off, two CRUD features. A kit value other than
+          # `default` makes this a job of its own.
+          - language: vue
+            kit: nuxt-ui
+            args: --ui-kit nuxt-ui --auth --features items,orders
+          # Two Vue apps (ADR-012): the shadcn primary and a Nuxt UI app
+          # beside it, each its own quality subject.
+          - language: vue
+            kit: two-apps
+            args: --auth --features items,orders --extra-frontend admin:nuxt-ui
+          # The page-free app-shell template (ADR-015): two layouts with
+          # sub-menus, the page extras as menu targets, every system page
+          # built in. Its generated runtime tests carry the coverage gate.
+          - language: vue
+            kit: app-shell
+            args: --ui-kit nuxt-ui --auth --frontend-app-template app-shell
+          # The same without sign-in: forge's no-auth composable behind the contract.
+          - language: vue
+            kit: app-shell-no-auth
+            args: --ui-kit nuxt-ui --frontend-app-template app-shell
+          # app-shell with the opt-in extras (ADR-016): the event_stream transport and
+          # live_query, whose unit, integration and browser tests carry their coverage.
+          - language: vue
+            kit: app-shell-live
+            args: --ui-kit nuxt-ui --auth --frontend-app-template app-shell --extras home,profile,settings,event_stream,live_query
+          # The Node template without a database (http-service): its own
+          # entrypoint, error and route tests carry the coverage gate.
+          - language: node
+            kit: http-service
+            args: --app-template http-service
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -83,23 +118,28 @@ jobs:
           python-version: '3.13'
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '22'
+          node-version: '26'
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
         if: matrix.language == 'rust'
         with:
           components: llvm-tools-preview
       - if: matrix.language == 'rust'
         run: cargo install cargo-llvm-cov --locked --version 0.9.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        if: matrix.language == 'go'
+        with:
+          go-version: '1.27'
+          cache: false
       - name: Resolve npm dependencies as of the registry snapshot
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         run: echo "npm_config_before=$FORGE_NPM_SNAPSHOT" >> "$GITHUB_ENV"
       - run: uv sync --locked --dev
       - name: Rendered application and shared-runtime gates
-        run: uv run --locked python scripts/check_generated_quality.py --language ${{ matrix.language }} --output .artifacts/generated-${{ matrix.language }}
+        run: uv run --locked python scripts/check_generated_quality.py --language ${{ matrix.language }} ${{ matrix.args }} --output .artifacts/generated-${{ matrix.language }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: generated-${{ matrix.language }}-coverage
+          name: generated-${{ matrix.language }}-${{ matrix.kit }}-coverage
           path: .artifacts/generated-*/.forge/coverage/
           include-hidden-files: true
           if-no-files-found: error

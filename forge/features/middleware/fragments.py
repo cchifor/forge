@@ -76,6 +76,12 @@ def register_all(api: ForgeAPI) -> None:
                     dependencies=("@fastify/rate-limit@11.2.1",),
                 ),
                 BackendLanguage.RUST: FragmentImplSpec(fragment_dir=_impl("rate_limit", "rust")),
+                # ``auth.mode`` decides whether a verified identity can key
+                # the bucket by tenant (generate) or only the address (none).
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("rate_limit", "go"),
+                    reads_options=("auth.mode",),
+                ),
             },
         )
     )
@@ -95,6 +101,9 @@ def register_all(api: ForgeAPI) -> None:
                 ),
                 BackendLanguage.RUST: FragmentImplSpec(
                     fragment_dir=_impl("security_headers", "rust"),
+                ),
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("security_headers", "go"),
                 ),
             },
         )
@@ -132,6 +141,9 @@ def register_all(api: ForgeAPI) -> None:
                 BackendLanguage.PYTHON: FragmentImplSpec(
                     fragment_dir=_impl("pii_redaction", "python"),
                 ),
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("pii_redaction", "go"),
+                ),
             },
         )
     )
@@ -153,6 +165,20 @@ def register_all(api: ForgeAPI) -> None:
                     fragment_dir=_impl("response_cache", "node"),
                     dependencies=("@fastify/caching@9.0.4",),
                     env_vars=(("RESPONSE_CACHE_URL", "redis://redis:6379/1"),),
+                ),
+                BackendLanguage.GO: FragmentImplSpec(
+                    fragment_dir=_impl("response_cache", "go"),
+                    # miniredis backs the generated unit tests.
+                    dependencies=(
+                        "github.com/redis/go-redis/v9@v9.23.0",
+                        "github.com/alicebob/miniredis/v2@v2.40.0",
+                    ),
+                    # An empty prefix keeps the per-service default
+                    # "<service>:cache".
+                    env_vars=(
+                        ("RESPONSE_CACHE_URL", "redis://redis:6379/1"),
+                        ("RESPONSE_CACHE_PREFIX", ""),
+                    ),
                 ),
             },
         )

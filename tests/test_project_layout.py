@@ -57,11 +57,14 @@ ROOT_ENTRIES = frozenset(
         # Provenance and the regeneration recipe.
         "forge.toml",
         ".forge",
-        # Agent instructions and the mirrored forge skill.
+        # Agent instructions, the mirrored skills, and a nuxt-ui project's MCP
+        # configuration for Claude Code and Codex.
         "AGENTS.md",
         "CLAUDE.md",
         ".agents",
         ".claude",
+        ".mcp.json",
+        ".codex",
         # Repository hygiene and CI.
         ".git",
         ".github",
@@ -180,14 +183,16 @@ def _gatekeeper_project(framework: FrontendFramework) -> ProjectConfig:
         project_name=f"layout-{framework.value}",
         # 5000 is the Gatekeeper's port.
         backends=[BackendConfig(name="api", language=BackendLanguage.PYTHON, server_port=5010)],
-        frontend=FrontendConfig(
-            project_name=f"layout-{framework.value}",
-            framework=framework,
-            include_auth=True,
-            include_chat=False,
-            # Flutter's home feature needs the generated OpenAPI client.
-            include_openapi=framework == FrontendFramework.FLUTTER,
-        ),
+        frontends=[
+            FrontendConfig(
+                project_name=f"layout-{framework.value}",
+                framework=framework,
+                include_auth=True,
+                include_chat=False,
+                # Flutter's home feature needs the generated OpenAPI client.
+                include_openapi=framework == FrontendFramework.FLUTTER,
+            )
+        ],
         include_keycloak=True,
         options={"auth.provider": "gatekeeper", "platform.mcp": True},
     )
@@ -263,9 +268,18 @@ def test_rendered_vue_project_keeps_frontend_fragments_in_the_app(
     _assert_frontend_layout(vue_project, _VUE_FRONTEND_FILES)
     provenance = read_forge_toml(vue_project / "forge.toml").provenance
     assert provenance[_VUE_FRONTEND_FILES[0]]["fragment_name"] == (
+        "platform_auth_session_dialog_vue"
+    )
+    assert provenance[_VUE_FRONTEND_FILES[1]]["fragment_name"] == (
         "platform_auth_session_timeout_vue"
     )
-    _assert_preview_matches(vue_project, monkeypatch, "platform_auth_session_timeout_vue", "mcp_ui")
+    _assert_preview_matches(
+        vue_project,
+        monkeypatch,
+        "platform_auth_session_timeout_vue",
+        "platform_auth_session_dialog_vue",
+        "mcp_ui",
+    )
 
 
 def test_rendered_svelte_project_keeps_frontend_fragments_in_the_app(
@@ -433,8 +447,10 @@ def test_update_removes_outputs_left_at_the_old_root_placement(
     updated = read_forge_toml(manifest_path).provenance
     assert not [rel for rel in updated if rel.startswith("src/") or rel == ".keep"]
     assert updated["mcp.config.example.json"]["fragment_name"] == "mcp_config"
-    # An editable file the generator no longer writes stays for the owner.
-    assert (project / ".keep").is_file()
+    # An editable file the generator no longer writes is taken back while it is
+    # unchanged since emission (ADR-015); an edited one would stay, reported.
+    assert not (project / ".keep").exists()
+    assert ".keep" not in report["left_in_place"]
     assert verify_architecture(project)["passed"]
 
 

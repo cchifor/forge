@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from forge.config import BackendConfig, ProjectConfig
     from forge.sync.provenance import ProvenanceCollector
 
@@ -38,6 +40,9 @@ def apply_common_files(
         COMMON_DIR / "pre-commit-config.yaml",
         project_root / ".pre-commit-config.yaml",
         collector,
+        transform=_allow_compose_tags
+        if any(fc.dev_server for fc in config.active_frontends)
+        else None,
     )
     # CI workflows: emit one per distinct backend language. The first
     # language keeps the canonical ``ci.yml`` name (back-compat + golden
@@ -61,10 +66,15 @@ def apply_common_files(
             from forge.quality.model import subjects
 
             matrix = [item for item in subjects(config) if item["language"] == bc.language.value]
+            workflow = ci_src.read_text().replace("__FORGE_SERVICE_MATRIX__", json.dumps(matrix))
+            isolation = _isolation_matrix(config, bc.language)
+            isolation_src = COMMON_DIR / f"ci_{bc.language.value}_isolation.yml"
+            if isolation and isolation_src.is_file():
+                workflow += isolation_src.read_text().replace(
+                    "__FORGE_ISOLATION_MATRIX__", json.dumps(isolation)
+                )
             destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_text(
-                ci_src.read_text().replace("__FORGE_SERVICE_MATRIX__", json.dumps(matrix))
-            )
+            destination.write_text(workflow)
             if collector:
                 collector.record(destination, origin="base-template", template_name="_common")
 
@@ -89,17 +99,81 @@ def apply_common_files(
     _copy_if_absent(
         COMMON_DIR / "claude-settings.json", project_root / ".claude/settings.json", collector
     )
-    if config.frontend and config.frontend.framework.value in {"vue", "svelte"}:
-        _copy_if_absent(
-            COMMON_DIR / "browser-coverage.ts",
-            project_root / "apps" / config.frontend_slug / "scripts/browser-coverage.ts",
-            collector,
-        )
-        _copy_if_absent(
-            COMMON_DIR / "remap-browser.mjs",
-            project_root / "apps" / config.frontend_slug / "scripts/remap-browser.mjs",
-            collector,
-        )
+    from forge.frontend_csp import csp_enabled  # noqa: PLC0415
+
+    for fc in config.active_frontends:
+        app = project_root / "apps" / fc.name
+        if fc.framework.value in {"vue", "svelte"}:
+            _copy_if_absent(
+                COMMON_DIR / "browser-coverage.ts", app / "scripts/browser-coverage.ts", collector
+            )
+            _copy_if_absent(
+                COMMON_DIR / "remap-browser.mjs", app / "scripts/remap-browser.mjs", collector
+            )
+        if csp_enabled(config, fc):
+            # The browser suites against the production build under the policy
+            # nginx.conf sends (security.csp); the rendered lane runs them.
+            _copy_if_absent(COMMON_DIR / "serve-csp.mjs", app / "scripts/serve-csp.mjs", collector)
+            _copy_if_absent(
+                COMMON_DIR / "playwright.csp.config.ts",
+                app / "playwright.csp.config.ts",
+                collector,
+            )
+    # Project-wide, once: any Vue app on Nuxt UI brings the kit's agent tooling.
+    if any(
+        fc.framework.value == "vue" and fc.ui_kit == "nuxt-ui" for fc in config.active_frontends
+    ):
+        _copy_nuxt_ui_agent_tooling(project_root, collector)
+
+
+def _copy_nuxt_ui_agent_tooling(project_root: Path, collector: ProvenanceCollector | None) -> None:
+    """Give a ``nuxt-ui`` project the official Nuxt UI skill and its MCP server.
+
+    The skill (``forge.ui_kits.NUXT_UI_SKILL_TAG``) goes to both agent
+    discovery locations, like the forge-platform skill. ``.mcp.json`` names
+    the server for Claude Code, ``.codex/config.toml`` for Codex, which reads
+    it only in a project the user trusts.
+    """
+    skill_source = COMMON_DIR / "skills" / "nuxt-ui"
+    for agent in (".agents", ".claude"):
+        for source in sorted(skill_source.rglob("*")):
+            if source.is_file():
+                _copy_if_absent(
+                    source,
+                    project_root / agent / "skills" / "nuxt-ui" / source.relative_to(skill_source),
+                    collector,
+                )
+    _copy_if_absent(COMMON_DIR / "mcp.json", project_root / ".mcp.json", collector)
+    _copy_if_absent(
+        COMMON_DIR / "codex-config.toml", project_root / ".codex" / "config.toml", collector
+    )
+
+
+def _isolation_matrix(config: ProjectConfig, language: object) -> list[dict]:
+    """Backends of *language* whose tenant isolation CI tests as the app role.
+
+    One entry per backend with a ``database.rls_app_role`` role: the
+    ``tenant-isolation`` job migrates its database as the owner, creates the
+    role with ``deploy/compose/db-app-role.sh`` and runs the isolation test as it.
+    """
+    from forge.config._topology import db_app_role  # noqa: PLC0415
+
+    if config.backend_mode != "generate":
+        return []
+    entries = []
+    for bc in config.backends:
+        role = db_app_role(bc, config.options, config.database_mode)
+        if bc.language == language and role:
+            entries.append(
+                {
+                    "name": bc.name,
+                    "path": f"services/{bc.name}",
+                    "runtime": bc.python_version if bc.language.value == "python" else "",
+                    "db_name": bc.name.replace("-", "_"),
+                    "app_role": role,
+                }
+            )
+    return entries
 
 
 def _ci_source_for(bc: BackendConfig) -> Path | None:
@@ -110,17 +184,40 @@ def _ci_source_for(bc: BackendConfig) -> Path | None:
         BackendLanguage.PYTHON: COMMON_DIR / "ci_python.yml",
         BackendLanguage.NODE: COMMON_DIR / "ci_node.yml",
         BackendLanguage.RUST: COMMON_DIR / "ci_rust.yml",
+        BackendLanguage.GO: COMMON_DIR / "ci_go.yml",
     }
     return mapping.get(bc.language)
 
 
-def _copy_if_absent(src: Path, dst: Path, collector: ProvenanceCollector | None) -> None:
+def _allow_compose_tags(text: str) -> str:
+    """Let ``check-yaml`` read the dev overlay's ``!reset`` and ``!override`` tags.
+
+    The hook refuses a tag it has no constructor for unless it runs with ``--unsafe``, which
+    only parses the file (it still reports a syntax error) and builds nothing from it.
+    """
+    return text.replace(
+        "      - id: check-yaml\n",
+        "      - id: check-yaml\n        args: [--unsafe]  # docker-compose.dev.yaml uses !reset/!override\n",
+        1,
+    )
+
+
+def _copy_if_absent(
+    src: Path,
+    dst: Path,
+    collector: ProvenanceCollector | None,
+    *,
+    transform: Callable[[str], str] | None = None,
+) -> None:
     if dst.exists():
         return
     if not src.is_file():
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dst)
+    if transform is None:
+        shutil.copy2(src, dst)
+    else:
+        dst.write_text(transform(src.read_text(encoding="utf-8")), encoding="utf-8")
     if collector is not None:
         # template_name points at the shared "_common" tree under
         # forge/templates/_common/, which isn't a Copier template (no

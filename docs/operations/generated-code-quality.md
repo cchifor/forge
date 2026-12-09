@@ -35,7 +35,9 @@ For Python, put a Dishka `Provider` in `app/custom/` and compose it with
 `create_app(providers=[YourProvider()])`; the generated lifecycle keeps its
 defaults and manages the combined container. In Node, register application
 Fastify plugins on the returned app before listening. In Rust, compose the
-returned Axum router from the application entry point. Keep these registrations
+returned Axum router from the application entry point. In Go, wrap or mount the
+handler `app.New` returns from `cmd/server`, and implement repository or port
+interfaces in your own packages. Keep these registrations
 in scaffold/application files and implement the published port contracts.
 
 For Vue and Svelte, explicit `npm run codegen` writes service-specific OpenAPI
@@ -121,11 +123,13 @@ to execute successfully, even if another suite already covers those lines.
 
 Adapters use coverage.py for Python, Vitest/V8 for Node and frontend unit/
 integration tests, instrumented Playwright browser coverage for Vue/Svelte,
-cargo-llvm-cov for Rust, and Flutter LCOV. Python SDKs are installed editable
-so tests measure the actual vendored sources. This does not permit editing
-protected files. Rust and Node integration suites require a disposable
-PostgreSQL database through `DATABASE_URL`. Flutter E2E runs on Linux by
-default (`FORGE_FLUTTER_DEVICE` can select another device).
+cargo-llvm-cov for Rust, `go test -coverpkg` coverprofiles for Go (E2E also
+merges `go build -cover` binary data through `go tool covdata`), and Flutter
+LCOV. Python SDKs are installed editable so tests measure the actual vendored
+sources. This does not permit editing protected files. Rust, Go and Node
+integration suites require a disposable PostgreSQL database through
+`DATABASE_URL`. Flutter E2E runs on Linux by default (`FORGE_FLUTTER_DEVICE`
+can select another device).
 
 Frontend browser tests exercise the generated UI in a real Chromium process.
 They do not claim to validate a deployed backend/authentication stack. Add
@@ -140,7 +144,7 @@ count as success. Credentials belong in CI secrets/environment, not recipes.
 
 The repository's [generated-quality workflow](../../.github/workflows/generated-quality.yml)
 runs policy/acceptance checks on Windows and Linux and rendered native gates
-for Python, Node, Rust, Vue, and Svelte on Linux. These lanes exercise selected
+for Python, Node, Rust, Go, Vue, and Svelte on Linux. These lanes exercise selected
 configurations, not every possible option cross-product. Pull request runs
 resolve the rendered npm applications as of a recorded registry snapshot; a
 weekly run resolves them against the live registry to detect upstream changes
@@ -155,6 +159,35 @@ device/E2E coverage path was not validated in the generated-quality rollout
 passing is not evidence of native test coverage. Validate the adapter, device,
 and full suite inventory for a Flutter deployment before claiming this gate
 passes. See [capability limits](../reference/limitations.md).
+
+### Subset runs
+
+A CI that tests only the subjects a change touches cannot hand the gate every
+subject's reports. `--quality coverage --coverage-subjects api,web` gates the named
+subjects alone, each in full (all three suites, every source file, strictly
+greater than 80% on changed lines):
+
+- a backend or frontend not named needs no report and is listed under `skipped`,
+  unless the change touched its sources: then the gate fails and asks for it to
+  be named;
+- a shared package is gated when it is named, when a named subject's reports
+  exercise it, or when the change touched its gated sources (not its tests),
+  from every report present. Unnamed, it requires coverage only of the files the
+  change touched, and every required suite only when the change touched it: a
+  package the named subjects merely load is checked for fresh, consistent
+  reports, not for an e2e run they did not do. Touched but reached by no report
+  of the run, it fails with a message to name a subject whose tests reach it;
+- reports of subjects not named count only toward shared packages; an unknown
+  name or an empty list fails.
+
+A subset needs `--base-ref`, since it gates what the change touched; without it
+the gate fails. The list is comma-separated, and `--coverage-subjects` is refused
+outside `--quality coverage`.
+
+Without `--coverage-subjects` every subject is gated, as above, and `--subject` keeps its
+meaning for `--quality test`. Run the full gate where a
+change merges (for instance on every push to the integration branch): a
+subset run proves only the subjects it names.
 
 ## Enforcing checks on GitHub
 

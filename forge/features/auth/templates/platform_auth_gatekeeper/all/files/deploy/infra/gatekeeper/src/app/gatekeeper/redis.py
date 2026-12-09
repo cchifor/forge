@@ -7,6 +7,11 @@ operations transparently fall back to an in-memory store.  A background
 ``asyncio`` task retries the Redis connection with **exponential backoff**.
 Once Redis recovers, subsequent operations use the live connection again.
 
+Each switch to the in-memory store increments
+``gatekeeper_redis_fallback_total`` (a failed connection at startup, or the
+first failed operation on any path, the rate limiter's pipeline included);
+each recovery increments ``gatekeeper_redis_reconnections_total``.
+
 Public API
 ----------
 :func:`init_redis`  — call once at startup (ASGI lifespan).
@@ -27,6 +32,8 @@ from typing import Any
 import redis.asyncio as redis
 
 from app.gatekeeper.config import get_settings
+from app.gatekeeper.metrics import REDIS_FALLBACK_EVENTS, REDIS_RECONNECTIONS
+from app.middleware.log_redaction import redact_url
 
 logger = logging.getLogger(__name__)
 
@@ -85,11 +92,23 @@ class InMemoryStore:
             self._expiry.pop(key, None)
         return value
 
-    async def set(self, key: str, value: str, **kwargs: Any) -> None:  # noqa: A003
+    async def set(self, key: str, value: str, **kwargs: Any) -> bool | None:  # noqa: A003
+        """SET with ``ex``, ``nx`` (only if absent) and ``xx`` (only if present).
+
+        Returns ``True`` when written and ``None`` when ``nx``/``xx`` refused,
+        as redis-py does.
+        """
+        self._evict_if_expired(key)
+        if (kwargs.get("nx") and key in self._data) or (
+            kwargs.get("xx") and key not in self._data
+        ):
+            return None
         self._data[key] = value
+        self._expiry.pop(key, None)
         ex = kwargs.get("ex")
         if ex is not None:
             self._expiry[key] = time.time() + int(ex)
+        return True
 
     async def setex(self, key: str, seconds: int, value: str) -> None:
         """SET key value EX seconds — atomic set-with-expiry."""
@@ -119,6 +138,15 @@ class InMemoryStore:
                 self._expiry.pop(key, None)
                 count += 1
         return count
+
+    async def delete_if_equals(self, key: str, value: str) -> int:
+        """Delete *key* only while it holds *value*; returns 1 if deleted, else 0."""
+        self._evict_if_expired(key)
+        if self._data.get(key) != value:
+            return 0
+        del self._data[key]
+        self._expiry.pop(key, None)
+        return 1
 
     async def incr(self, key: str) -> int:
         self._evict_if_expired(key)
@@ -442,12 +470,15 @@ class ResilientRedis:
             await self._redis_client.ping()  # type: ignore[misc]  # ty:ignore[invalid-await]
             self._using_redis = True
             self._attempt = 0
-            logger.info("Redis connection established at %s", self._redis_url)
+            logger.info(
+                "Redis connection established at %s", redact_url(self._redis_url)
+            )
         except _RECONNECT_ERRORS as exc:
             logger.warning(
                 "Cannot connect to Redis (%s). Using in-memory fallback.", exc
             )
             self._using_redis = False
+            REDIS_FALLBACK_EVENTS.inc()
             self._schedule_reconnect()
 
     async def close(self) -> None:
@@ -497,6 +528,7 @@ class ResilientRedis:
                 await self._redis_client.ping()  # type: ignore[misc]  # ty:ignore[invalid-await]
                 self._using_redis = True
                 self._attempt = 0
+                REDIS_RECONNECTIONS.inc()
                 logger.info("Redis reconnected successfully.")
                 return
             except _RECONNECT_ERRORS as exc:
@@ -506,13 +538,18 @@ class ResilientRedis:
                 )
 
     def _on_redis_failure(self, exc: Exception) -> None:
-        """Switch to in-memory and trigger reconnection."""
+        """Switch to in-memory and trigger reconnection.
+
+        Every proxied operation and both pipeline steps come here, so a
+        switch is counted once, whichever path failed first.
+        """
         if self._using_redis:
             logger.warning(
                 "Redis operation failed (%s). Switching to in-memory fallback.",
                 exc,
             )
             self._using_redis = False
+            REDIS_FALLBACK_EVENTS.inc()
             self._schedule_reconnect()
 
     # -- Proxied Redis operations -----------------------------------------
@@ -537,8 +574,9 @@ class ResilientRedis:
         """
         return await self._exec("getdel", key)  # type: ignore[return-value]
 
-    async def set(self, key: str, value: str, **kwargs: Any) -> None:  # noqa: A003
-        await self._exec("set", key, value, **kwargs)
+    async def set(self, key: str, value: str, **kwargs: Any) -> bool | None:  # noqa: A003
+        """SET; returns ``True`` when written, ``None`` when ``nx``/``xx`` refused."""
+        return await self._exec("set", key, value, **kwargs)  # type: ignore[return-value]
 
     async def setex(self, key: str, seconds: int, value: str) -> None:
         await self._exec("setex", key, seconds, value)
@@ -566,6 +604,32 @@ class ResilientRedis:
 
     async def delete(self, *keys: str) -> int:
         return await self._exec("delete", *keys)  # type: ignore[return-value]
+
+    async def delete_if_equals(self, key: str, value: str) -> int:
+        """Delete *key* only while it holds *value*, atomically.
+
+        On live Redis this is an optimistic transaction (``WATCH``/``MULTI``)
+        on the raw client: a change between the check and the delete aborts
+        it and nothing is deleted. The in-memory store does the same check on
+        fallback. Returns 1 if the key was deleted, else 0.
+        """
+        if self._using_redis:
+            try:
+                async with self._redis_client.pipeline(  # type: ignore[union-attr]
+                    transaction=True
+                ) as pipe:
+                    try:
+                        await pipe.watch(key)
+                        if await pipe.get(key) != value:
+                            return 0
+                        pipe.multi()
+                        pipe.delete(key)
+                        return int((await pipe.execute())[0])
+                    except redis.WatchError:
+                        return 0
+            except _RECONNECT_ERRORS as exc:
+                self._on_redis_failure(exc)
+        return await self._memory.delete_if_equals(key, value)
 
     async def incr(self, key: str) -> int:
         return await self._exec("incr", key)  # type: ignore[return-value]
@@ -611,7 +675,7 @@ async def init_redis() -> ResilientRedis:
         return _client  # type: ignore[return-value]
 
     cfg = get_settings()
-    logger.info("Initialising Redis connection to %s …", cfg.redis_url)
+    logger.info("Initialising Redis connection to %s …", redact_url(cfg.redis_url))
     _client = ResilientRedis(cfg.redis_url)
     await _client.connect()
     return _client
@@ -651,8 +715,9 @@ def set_redis(client: Any) -> None:
     """
     Override the module-level Redis client.
 
-    Accepts a :class:`ResilientRedis`, a ``fakeredis`` instance (used in
-    tests), or ``None`` to clear.
+    Accepts a :class:`ResilientRedis` or ``None`` to clear. A fake client
+    used in tests must be wrapped in :class:`ResilientRedis`: callers use its
+    API (``delete_if_equals``), which a raw redis-py or fakeredis client lacks.
     """
     global _client
     _client = client

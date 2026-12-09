@@ -10,7 +10,8 @@ from __future__ import annotations
 import argparse
 import functools
 
-from forge.config import FrontendFramework
+from forge.config import BACKEND_REGISTRY, BackendLanguage, FrontendFramework
+from forge.ui_kits import COLOR_SCHEME_CHOICES
 from forge.ui_kits import COLOR_SCHEMES as _COLOR_SCHEMES
 
 FRAMEWORK_MAP = {
@@ -58,6 +59,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite", choices=["unit", "integration", "e2e", "all"], default="all")
     p.add_argument(
         "--subject", help="Run tests for one service or frontend from --quality inventory."
+    )
+    # not --subjects: that would make every abbreviation of --subject (--subj, ...) ambiguous
+    p.add_argument(
+        "--coverage-subjects",
+        help=(
+            "With --quality coverage: a comma-separated list of subjects to gate (a CI that tested a "
+            "subset); absent, every subject is gated."
+        ),
     )
     p.add_argument(
         "--base-ref", help="Git base for changed-line coverage; absent means all source is new."
@@ -118,13 +127,18 @@ def _build_parser() -> argparse.ArgumentParser:
         "--backend-language",
         choices=backend_language_choices,
         help="Backend language: python (FastAPI), node (Fastify), rust (Axum), "
-        "or any plugin-registered backend.",
+        "go (chi), or any plugin-registered backend.",
     )
     p.add_argument("--backend-name", metavar="NAME", help="Backend service name (default: backend)")
     p.add_argument("--backend-port", type=int, metavar="PORT")
-    p.add_argument("--python-version", choices=["3.13", "3.12", "3.11"])
-    p.add_argument("--node-version", choices=["22", "24"])
-    p.add_argument("--rust-edition", choices=["2021", "2024"])
+    # The version choices are the registry's, which the interactive prompt offers too.
+    for flag, language in (
+        ("--python-version", BackendLanguage.PYTHON),
+        ("--node-version", BackendLanguage.NODE),
+        ("--rust-edition", BackendLanguage.RUST),
+        ("--go-version", BackendLanguage.GO),
+    ):
+        p.add_argument(flag, choices=list(BACKEND_REGISTRY[language].version_choices))
 
     # Frontend. Choices are read at parser-build time (after plugin load, like
     # --backend-language), so a plugin that registered a frontend (e.g. solid)
@@ -137,7 +151,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--author-name", metavar="NAME")
     p.add_argument("--package-manager", choices=["npm", "pnpm", "yarn", "bun"])
     p.add_argument("--frontend-port", type=int, metavar="PORT")
-    p.add_argument("--color-scheme", choices=COLOR_SCHEMES)
+    p.add_argument(
+        "--color-scheme",
+        choices=COLOR_SCHEME_CHOICES,
+        help="Primary colour. Svelte, Flutter and shadcn take the first eight; "
+        "nuxt-ui also takes any Tailwind CSS palette name.",
+    )
     p.add_argument(
         "--org-name", metavar="ORG", help="Flutter org in reverse domain (e.g. com.example)"
     )
@@ -153,6 +172,14 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="Component library of the Vue template. Defaults to 'shadcn'. "
         "Svelte and Flutter keep their own kits.",
+    )
+    p.add_argument(
+        "--dev-server",
+        action="store_true",
+        default=None,
+        help="Vue only: also generate docker-compose.dev.yaml, which runs the "
+        "frontend as a Vite dev server with hot reload (docker compose up --watch). "
+        "Off by default.",
     )
 
     # Frontend toggles
@@ -470,7 +497,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--doctor",
         action="store_true",
-        help="Run environment diagnostics (Python/Node/Rust/Flutter toolchains, Docker, ports, forge.toml).",
+        help="Run environment diagnostics (Python/Node/Rust/Go/Flutter toolchains, Docker, ports, forge.toml).",
     )
 
     # Ports validation — compile every `_shared/ports/<port>/contract.tsp`
@@ -839,6 +866,7 @@ _SUBFLAG_PARENTS: dict[str, frozenset[str]] = {
     "resolution": frozenset({"quality"}),
     "suite": frozenset({"quality"}),
     "subject": frozenset({"quality"}),
+    "coverage_subjects": frozenset({"quality"}),
     "base_ref": frozenset({"quality"}),
     # --update family
     "update_mode": frozenset({"update"}),

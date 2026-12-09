@@ -45,8 +45,8 @@ class TestParseArgs:
         assert args.backend_port == 8080
 
     def test_python_version_choices(self):
-        args = self._parse("--python-version", "3.11")
-        assert args.python_version == "3.11"
+        args = self._parse("--python-version", "3.14")
+        assert args.python_version == "3.14"
 
     def test_invalid_python_version(self):
         with pytest.raises(SystemExit):
@@ -167,11 +167,13 @@ class TestPrintSummary:
                     project_name="Shop", server_port=8000, features=["products", "orders"]
                 )
             ],
-            frontend=FrontendConfig(
-                framework=FrontendFramework.VUE,
-                project_name="Shop",
-                server_port=3000,
-            ),
+            frontends=[
+                FrontendConfig(
+                    framework=FrontendFramework.VUE,
+                    project_name="Shop",
+                    server_port=3000,
+                )
+            ],
         )
         out = self._capture(config)
         assert "Vue" in out
@@ -182,12 +184,14 @@ class TestPrintSummary:
         config = ProjectConfig(
             project_name="App",
             backends=[BackendConfig(project_name="App")],
-            frontend=FrontendConfig(
-                framework=FrontendFramework.FLUTTER,
-                project_name="App",
-                features=["items"],
-                server_port=5173,
-            ),
+            frontends=[
+                FrontendConfig(
+                    framework=FrontendFramework.FLUTTER,
+                    project_name="App",
+                    features=["items"],
+                    server_port=5173,
+                )
+            ],
         )
         out = self._capture(config)
         assert "Flutter" in out

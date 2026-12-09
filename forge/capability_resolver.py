@@ -19,11 +19,12 @@ so generation + re-application produce identical output.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from forge.config import BackendLanguage, FrontendFramework, ProjectConfig
+from forge.config import BackendLanguage, ProjectConfig
 from forge.errors import (
     OPTIONS_DEP_CYCLE,
     OPTIONS_FRAGMENT_CONFLICT,
@@ -315,8 +316,9 @@ def _validate_reads_options(fragment_names: set[str]) -> None:
 # languages. A user-selected value with no compatible project backend
 # hard-errors at config time instead of silently emitting the abstract port
 # with no adapter (a service that starts, then fails at the first call).
-# ``openai`` is intentionally absent: its TS (``@ai-sdk/openai``) and Rust
-# (``async-openai``) SDKs are real, so it stays valid on every backend.
+# ``openai`` is intentionally absent: its TS (``@ai-sdk/openai``), Rust
+# (``async-openai``) and Go (``openai-go``) adapters are real, so it stays
+# valid on every backend.
 _VALUE_REQUIRES_BACKEND: dict[tuple[str, object], frozenset[BackendLanguage]] = {
     ("llm.provider", "anthropic"): frozenset({BackendLanguage.PYTHON}),
     ("llm.provider", "ollama"): frozenset({BackendLanguage.PYTHON}),
@@ -329,6 +331,10 @@ _VALUE_REQUIRES_BACKEND: dict[tuple[str, object], frozenset[BackendLanguage]] = 
     ("queue.backend", "sqs"): frozenset({BackendLanguage.PYTHON}),
     ("queue.backend", "bullmq"): frozenset({BackendLanguage.NODE}),
     ("queue.backend", "apalis"): frozenset({BackendLanguage.RUST}),
+    ("queue.backend", "asynq"): frozenset({BackendLanguage.GO}),
+    # ``shared_rls`` ships on Python and Go (``allowed_backends`` on the
+    # option); the per-tenant-schema strategy is Python-only.
+    ("database.multitenancy", "schema_per_tenant"): frozenset({BackendLanguage.PYTHON}),
 }
 
 # Options where EVERY "active" (non-none / non-false) value is Python-only in
@@ -341,8 +347,8 @@ _PYTHON_ONLY_WHEN_ACTIVE: dict[str, frozenset[BackendLanguage]] = {
     "platform.mcp": frozenset({BackendLanguage.PYTHON}),
     # agent.mode (llm_only/tool_calling/multi_agent) fans out almost entirely to
     # Python-only fragments (agent, agent_streaming, agent_tools,
-    # conversation_persistence, mcp_server, mcp_ui) plus the tri-language
-    # llm_port. On a Node/Rust-only project it would silently resolve to just
+    # conversation_persistence, mcp_server, mcp_ui) plus the multi-language
+    # llm_port. On a Node/Rust/Go-only project it would silently resolve to just
     # llm_port — the requested agent capability missing, and a frontend chat
     # base-url pointing at an endpoint never generated. 'none' is inactive via
     # _INACTIVE_VALUES. (audit #16)
@@ -557,6 +563,25 @@ def _provider_needs_keycloak(provider: object) -> bool:
     return provider in _KEYCLOAK_DEPENDENT_PROVIDERS
 
 
+def auth_stack_generated(config: ProjectConfig) -> bool:
+    """Whether ``auth.mode`` stays ``generate`` after the no-keycloak coercion of :func:`resolve`.
+
+    The Vue template asks it before mounting the session-timeout dialog, which only the
+    generated auth stack emits (ADR-015).
+    """
+    from forge.options._registry import OPTION_REGISTRY  # noqa: PLC0415
+
+    def value(path: str) -> object:
+        if path in config.options:
+            return config.options[path]
+        option = OPTION_REGISTRY.get(path)
+        return option.default if option is not None else None
+
+    if value("auth.mode") != "generate":
+        return False
+    return config.include_keycloak or not _provider_needs_keycloak(value("auth.provider"))
+
+
 # ``database.multitenancy`` strategies that are recognised values but ship no
 # realisation yet. The option ACCEPTS them (so a forge.toml pinning one isn't
 # rejected outright by value-validation), but the resolver turns a USER
@@ -588,14 +613,111 @@ def _check_multitenancy_deferred(config: ProjectConfig) -> None:
         f"forge.toml (so a future version can realise it without a config "
         f"migration), but generation cannot proceed: it would produce a "
         f"project with no tenant isolation. Use database.multitenancy="
-        f"'shared_rls' (Postgres Row-Level Security) or 'schema_per_tenant' "
-        f"(per-tenant Postgres schema), both Python, today — or 'none' for "
-        f"application-layer scoping only.",
+        f"'shared_rls' (Postgres Row-Level Security; Python and Go) or "
+        f"'schema_per_tenant' (per-tenant Postgres schema; Python) today — or "
+        f"'none' for application-layer scoping only.",
         code=OPTIONS_INVALID_VALUE,
         context={
             "option": path,
             "value": value,
             "implemented": ["none", "shared_rls", "schema_per_tenant"],
+        },
+    )
+
+
+# Tenant-isolation strategies each Go service implements. A Go service the
+# selected strategy does not reach would run without tenant isolation, so a
+# project with Go services must pick one Go implements.
+_GO_MULTITENANCY: frozenset[str] = frozenset({"none", "shared_rls"})
+
+
+def _check_go_multitenancy(
+    config: ProjectConfig, project_backends: tuple[BackendLanguage, ...]
+) -> None:
+    """Reject a tenant-isolation strategy that would leave Go services unisolated."""
+    path = "database.multitenancy"
+    value = config.options.get(path, "none")
+    if BackendLanguage.GO not in project_backends or value in _GO_MULTITENANCY:
+        return
+    raise OptionsError(
+        f"database.multitenancy={value!r} has no Go implementation, so this "
+        f"project's Go services would run without tenant isolation. Use "
+        f"database.multitenancy='shared_rls' (Python and Go), or move the Go "
+        f"services to a separate configuration.",
+        code=OPTIONS_INVALID_VALUE,
+        context={
+            "option": path,
+            "value": value,
+            "go_implements": sorted(_GO_MULTITENANCY - {"none"}),
+            "project_backends": [b.value for b in project_backends],
+        },
+    )
+
+
+_DB_ISOLATING_MULTITENANCY: frozenset[str] = frozenset({"shared_rls", "schema_per_tenant"})
+_CLIENT_SUPPLIED_TENANT: frozenset[str] = frozenset({"header", "subdomain"})
+
+
+def _check_unverified_tenant(option_values: dict[str, object]) -> None:
+    """Refuse a client-chosen tenant that no verified identity backs.
+
+    Checked against the EFFECTIVE ``auth.mode`` (after the no-keycloak
+    coercion), since that is what the generated services run with.
+    ``database.allow_unverified_tenant`` opts out for a trusted gateway.
+    """
+    strategy = option_values.get("database.multitenancy")
+    resolution = option_values.get("database.tenant_resolution")
+    if (
+        strategy not in _DB_ISOLATING_MULTITENANCY
+        or resolution not in _CLIENT_SUPPLIED_TENANT
+        or option_values.get("auth.mode") != "none"
+        or option_values.get("database.allow_unverified_tenant")
+    ):
+        return
+    raise OptionsError(
+        f"database.multitenancy={strategy!r} with database.tenant_resolution="
+        f"{resolution!r} and auth.mode=none lets any caller choose the tenant: "
+        f"nothing verifies who sends the request, so anyone reads any tenant's "
+        f"data. Set auth.mode=generate (with include_keycloak, or auth.provider="
+        f"oidc_generic/in_memory), use database.tenant_resolution='token_claim', "
+        f"or set database.allow_unverified_tenant=true when a trusted gateway "
+        f"authenticates callers and owns the tenant header.",
+        code=OPTIONS_INVALID_VALUE,
+        context={
+            "database.multitenancy": strategy,
+            "database.tenant_resolution": resolution,
+            "auth.mode": "none",
+        },
+    )
+
+
+# The tenant source each self-registration mode gives new users a tenant from.
+_SELF_REGISTRATION_SOURCE = {
+    "own_organization": "organization",
+    "default_tenant": "user_attribute",
+}
+
+
+def _check_self_registration(option_values: dict[str, object]) -> None:
+    """A self-registration mode assigns a tenant of its own tenant source.
+
+    ``own_organization`` creates an organization; ``default_tenant`` sets the
+    ``tenant_id`` attribute.
+    """
+    source = option_values.get("auth.keycloak_tenant_source", "organization")
+    mode = option_values.get("auth.keycloak_self_registration", "off")
+    needed = _SELF_REGISTRATION_SOURCE.get(str(mode))
+    if needed is None or source == needed:
+        return
+    raise OptionsError(
+        f"auth.keycloak_self_registration={mode!r} gives new users a tenant through "
+        f"auth.keycloak_tenant_source={needed!r}, but it is {source!r}. Set "
+        f"auth.keycloak_tenant_source={needed!r}, or keep "
+        "auth.keycloak_self_registration='off'.",
+        code=OPTIONS_INVALID_VALUE,
+        context={
+            "auth.keycloak_self_registration": mode,
+            "auth.keycloak_tenant_source": source,
         },
     )
 
@@ -648,13 +770,72 @@ def _collect_component_fragments(config: ProjectConfig) -> set[str]:
     return {component_fragment_name(name) for name in resolved.ordered}
 
 
-def _project_ui_kit(config: ProjectConfig) -> str | None:
-    """The project's Vue UI kit, or ``None`` when its frontend has no kits."""
+def _project_ui_kits(config: ProjectConfig) -> tuple[str, ...]:
+    """The UI kits of the project's Vue frontends, primary first, without repeats.
+
+    Empty when no frontend has kits. A single-frontend project has at most one.
+    """
     from forge.ui_kits import applies_to  # noqa: PLC0415
 
-    if config.frontend is None or not applies_to(config.frontend.framework):
-        return None
-    return config.frontend.ui_kit
+    kits: list[str] = []
+    for fc in config.active_frontends:
+        if applies_to(fc.framework) and fc.ui_kit not in kits:
+            kits.append(fc.ui_kit)
+    return tuple(kits)
+
+
+def _component_closure(name: str, registry: Mapping[str, ComponentNode]) -> set[str]:
+    """``name`` and every component it pulls in, transitively."""
+    closure = {name}
+    found = [name]
+    # ``found`` grows while it is walked, so each component is visited once.
+    for current in found:
+        node = registry.get(current)
+        for child in node.children if node is not None else ():
+            if child not in closure:
+                closure.add(child)
+                found.append(child)
+    return closure
+
+
+def _renders_on(name: str, kit: str, registry: Mapping[str, ComponentNode]) -> bool:
+    """Whether ``name`` and its whole closure render on ``kit``."""
+    return all(
+        kit in registry[n].ui_kits for n in _component_closure(name, registry) if n in registry
+    )
+
+
+def selected_component_fragments(config: ProjectConfig) -> frozenset[str]:
+    """The fragments of every selected component and the components they pull in."""
+    components = list(getattr(config, "components", None) or [])
+    if not components:
+        return frozenset()
+    from forge.components import COMPONENT_REGISTRY, component_fragment_name  # noqa: PLC0415
+
+    names: set[str] = set()
+    for name in components:
+        names |= _component_closure(name, COMPONENT_REGISTRY)
+    return frozenset(component_fragment_name(n) for n in names)
+
+
+def component_fragments_for_kit(config: ProjectConfig, kit: str) -> frozenset[str]:
+    """The component fragments an app on ``kit`` receives.
+
+    A selected component lands in an app only with its whole closure: a
+    component whose child the kit cannot render (``Console`` beside the
+    shadcn-only ``StatCard``) is not applied to that app at all, rather than
+    applied without the child its files import.
+    """
+    components = list(getattr(config, "components", None) or [])
+    if not components:
+        return frozenset()
+    from forge.components import COMPONENT_REGISTRY, component_fragment_name  # noqa: PLC0415
+
+    names: set[str] = set()
+    for name in components:
+        if _renders_on(name, kit, COMPONENT_REGISTRY):
+            names |= _component_closure(name, COMPONENT_REGISTRY)
+    return frozenset(component_fragment_name(n) for n in names)
 
 
 def _check_component_ui_kits(
@@ -663,16 +844,29 @@ def _check_component_ui_kits(
     ordered: tuple[str, ...],
     registry: Mapping[str, ComponentNode],
 ) -> None:
-    """Refuse selected components, or children they pull in, the kit cannot render.
+    """Refuse selected components, or children they pull in, that no frontend's kit can render.
 
-    A refused child is reported through the selected component that needs it,
-    with the component the kit offers instead when the manifest names one.
+    A component is kept when at least one Vue frontend's kit renders it with
+    its whole closure (it is then applied to the apps that can). Otherwise the
+    refusal reports, against the primary's kit, each component that kit cannot
+    render, through the selected component that needs it, with the component
+    the kit offers instead when the manifest names one.
     """
-    kit = _project_ui_kit(config)
-    if kit is None:
+    kits = _project_ui_kits(config)
+    if not kits:
+        return
+    unplaced = [n for n in selected if not any(_renders_on(n, kit, registry) for kit in kits)]
+    if not unplaced:
         return
     from forge.ui_kits import refusal  # noqa: PLC0415
 
+    # Report only what no frontend can take: the closures of the unplaced
+    # components. With one kit that is every component the kit cannot render.
+    reported: set[str] = set()
+    for name in unplaced:
+        reported |= _component_closure(name, registry)
+    ordered = tuple(n for n in ordered if n in reported)
+    kit = kits[0]
     via: dict[str, str | None] = dict.fromkeys(selected)
     pending = list(selected)
     while pending:
@@ -702,16 +896,21 @@ def _check_component_ui_kits(
 
 
 def _check_fragment_ui_kits(config: ProjectConfig, fragment_set: set[str]) -> None:
-    """Refuse frontend fragments that declare kits without the project's."""
-    kit = _project_ui_kit(config)
-    if kit is None:
+    """Refuse frontend fragments that declare kits none of the project's Vue frontends uses.
+
+    A fragment some frontend's kit accepts is kept and applied to those apps only.
+    """
+    kits = _project_ui_kits(config)
+    if not kits:
         return
     from forge.ui_kits import refusal  # noqa: PLC0415
 
+    kit = ", ".join(kits)
     refused = sorted(
         name
         for name in fragment_set
-        if FRAGMENT_REGISTRY[name].ui_kits and kit not in FRAGMENT_REGISTRY[name].ui_kits
+        if FRAGMENT_REGISTRY[name].ui_kits
+        and not any(k in FRAGMENT_REGISTRY[name].ui_kits for k in kits)
     )
     if refused:
         raise OptionsError(
@@ -721,6 +920,81 @@ def _check_fragment_ui_kits(config: ProjectConfig, fragment_set: set[str]) -> No
             code=OPTIONS_INVALID_VALUE,
             context={"ui_kit": kit, "fragments": refused},
         )
+
+
+# A Helm release name: a DNS-1123 label of at most 53 characters.
+_RELEASE_NAME = re.compile(r"^[a-z0-9]([-a-z0-9]{0,51}[a-z0-9])?$")
+# The names of the infrastructure charts' releases and objects (CloudNativePG names its Services <cluster>-rw/-ro/-r,
+# the postgres chart a role's Secret and Database postgres-<role>).
+_INFRA_CHART_NAMES = {
+    **dict.fromkeys(
+        (
+            "postgres",
+            "postgres-rw",
+            "postgres-ro",
+            "postgres-r",
+            "postgres-events",
+            "postgres-keycloak",
+        ),
+        "the postgres chart",
+    ),
+    **dict.fromkeys(("redis", "redis-auth", "redis-config", "redis-headless"), "the redis chart"),
+    **dict.fromkeys(
+        ("keycloak", "keycloak-admin", "keycloak-hsts", "keycloak-realm", "keycloak-realm-sync"),
+        "the keycloak chart",
+    ),
+    **dict.fromkeys(
+        (
+            "gatekeeper",
+            "gatekeeper-auth",
+            "gatekeeper-config",
+            "gatekeeper-ratelimit",
+            "gatekeeper-registry",
+            "gatekeeper-secret",
+            "gatekeeper-signing",
+            "gatekeeper-strip-api-key",
+            "gatekeeper-untrusted-headers",
+        ),
+        "the gatekeeper chart",
+    ),
+}
+# The first label of the keycloak chart's host, auth.<host>; a further frontend is served on <name>.<host>.
+_KEYCLOAK_HOST_LABEL = "auth"
+
+
+def _check_service_chart_names(config: ProjectConfig, option_values: dict[str, object]) -> None:
+    """deploy.helm_layout=per_service writes deploy/helm/<name>/ per backend and frontend, installed as release <name>
+    beside the infrastructure charts: every name must be a release name, distinct from the others and from the
+    infrastructure charts' names, and a further frontend must not take the keycloak chart's host."""
+    from forge.config._topology import compute_topology, helm_postgres_conflict  # noqa: PLC0415
+
+    topology = compute_topology(config)
+    if topology["helm_keycloak"] and any(
+        fe["name"] == _KEYCLOAK_HOST_LABEL and not fe["primary"] for fe in topology["frontends"]
+    ):
+        raise OptionsError(
+            f"deploy.helm_layout=per_service: the frontend {_KEYCLOAK_HOST_LABEL!r} would be served on the keycloak "
+            f"chart's host, {_KEYCLOAK_HOST_LABEL}.<host>; rename the frontend"
+        )
+    names = [be["name"] for be in topology["backends"]] + [
+        fe["name"] for fe in topology["frontends"]
+    ]
+    seen: set[str] = set(_INFRA_CHART_NAMES)
+    for name in names:
+        if not _RELEASE_NAME.match(name):
+            raise OptionsError(
+                f"deploy.helm_layout=per_service: {name!r} is not a Helm release name (lowercase letters, digits "
+                "and '-', at most 53 characters); rename the service"
+            )
+        if name in seen:
+            raise OptionsError(
+                f"deploy.helm_layout=per_service: {name!r} is already taken by "
+                f"{_INFRA_CHART_NAMES.get(name, 'another service')}; rename the service"
+            )
+        seen.add(name)
+    conflict = helm_postgres_conflict(config, topology, option_values)
+    if conflict:
+        raise OptionsError(f"deploy.helm_layout=per_service: {conflict}; rename the service")
 
 
 def resolve(config: ProjectConfig) -> ResolvedPlan:
@@ -735,6 +1009,7 @@ def resolve(config: ProjectConfig) -> ResolvedPlan:
     _check_option_allowed_backends(config, project_backends)
     _check_app_template_exclusions(config)
     _check_multitenancy_deferred(config)
+    _check_go_multitenancy(config, project_backends)
 
     option_values = _apply_option_defaults(config.options)
     # The platform-auth gatekeeper stack depends on the keycloak + redis
@@ -774,8 +1049,22 @@ def resolve(config: ProjectConfig) -> ResolvedPlan:
     fragment_set = _collect_fragments(option_values)
     fragment_set |= _collect_component_fragments(config)
     fragment_set = _expand_deps(fragment_set)
+    # deploy.helm_layout picks how deploy.target=kubernetes packages the project: per_service puts one chart per
+    # service in place of the umbrella chart, after every dependency is in, so the umbrella cannot come back. The
+    # charts stay requested as the umbrella was.
+    requested_as: dict[str, str] = {}
+    if (
+        "deploy_helm_chart" in fragment_set
+        and option_values.get("deploy.helm_layout") == "per_service"
+    ):
+        _check_service_chart_names(config, option_values)
+        fragment_set.discard("deploy_helm_chart")
+        fragment_set.add("deploy_helm_service_charts")
+        requested_as["deploy_helm_service_charts"] = "deploy_helm_chart"
     _check_fragment_ui_kits(config, fragment_set)
     _check_security_constraints(option_values, fragment_set)
+    _check_unverified_tenant(option_values)
+    _check_self_registration(option_values)
     _validate_reads_options(fragment_set)
     _check_conflicts(fragment_set, project_backends)
     order = _topo_sort(fragment_set)
@@ -794,12 +1083,9 @@ def resolve(config: ProjectConfig) -> ResolvedPlan:
             # impl's language, e.g. a Vue + Node-only project), but it must still
             # be applied. Keep it, targeting its (single) project-scoped impl
             # language so ``apply_project_features`` applies it exactly once.
-            project_frontend = (
-                config.frontend.framework if config.frontend else FrontendFramework.NONE
-            )
             if (
                 frag.target_frontends
-                and project_frontend in frag.target_frontends
+                and any(fc.framework in frag.target_frontends for fc in config.active_frontends)
                 and any(impl.scope == "project" for impl in frag.implementations.values())
             ):
                 project_lang = next(
@@ -823,7 +1109,9 @@ def resolve(config: ProjectConfig) -> ResolvedPlan:
             # to preserve pre-WS2 behavior for ad-hoc ProjectConfig
             # construction without origins (test fixtures, in-memory
             # callers that haven't been ported).
-            if _is_user_selected(config.options, name, config.option_origins):
+            if _is_user_selected(
+                config.options, requested_as.get(name, name), config.option_origins
+            ):
                 supported = ", ".join(sorted(lg.value for lg in frag.implementations)) or "(none)"
                 present = ", ".join(lang.value for lang in project_backends) or "(none)"
                 raise OptionsError(

@@ -86,6 +86,35 @@ class TestInferBackends:
     def test_missing_services_dir_returns_empty(self, tmp_path: Path) -> None:
         assert _infer_backends(tmp_path) == []
 
+    def test_recovers_each_backends_app_template(self, tmp_path: Path) -> None:
+        """An http-service or a worker comes back as itself, with its own default features."""
+        rendered = {
+            "capture": ("package.json", "services/node-service-template", "use_database: false\n"),
+            "store": ("package.json", "services/node-service-template", ""),
+            "jobs": ("pyproject.toml", "services/python/worker", ""),
+            "tenants": ("pyproject.toml", "services/python/tenant-management-service", ""),
+            "legacy": ("package.json", None, ""),
+        }
+        for name, (marker, template_dir, extra) in rendered.items():
+            service = tmp_path / "services" / name
+            service.mkdir(parents=True)
+            (service / marker).write_text("{}", encoding="utf-8")
+            if template_dir is not None:
+                answers = f"_src_path: /venv/site-packages/forge/templates/{template_dir}\n{extra}"
+                (service / ".copier-answers.yml").write_text(answers, encoding="utf-8")
+
+        backends = {b.name: b for b in _infer_backends(tmp_path)}
+
+        assert {name: b.app_template for name, b in backends.items()} == {
+            "capture": "http-service",
+            "jobs": "worker",
+            "legacy": "crud-service",
+            "store": "crud-service",
+            "tenants": "tenant-management-service",
+        }
+        assert backends["capture"].features == []
+        assert backends["store"].features == ["items"]
+
 
 class TestUpdateProject:
     def test_refuses_without_forge_toml(self, tmp_path: Path) -> None:
@@ -216,7 +245,7 @@ class TestIntegrationAgainstGenerator:
                     language=BackendLanguage.PYTHON,
                 ),
             ],
-            frontend=FrontendConfig(framework=FrontendFramework.NONE, project_name="updatable"),
+            frontends=[FrontendConfig(framework=FrontendFramework.NONE, project_name="updatable")],
             options={"middleware.rate_limit": True},
             output_dir=str(tmp_path),
         )
@@ -270,7 +299,9 @@ class TestIntegrationAgainstGenerator:
                     language=BackendLanguage.NODE,
                 ),
             ],
-            frontend=FrontendConfig(framework=FrontendFramework.NONE, project_name="node_update"),
+            frontends=[
+                FrontendConfig(framework=FrontendFramework.NONE, project_name="node_update")
+            ],
             # No user options — every persisted option is a default.
             options={},
             output_dir=str(tmp_path),
@@ -324,9 +355,9 @@ class TestIntegrationAgainstGenerator:
         cfg = ProjectConfig(
             project_name="alias_origin",
             backends=[],  # frontend-only project
-            frontend=FrontendConfig(
-                framework=FrontendFramework.VUE, project_name="alias_origin"
-            ),
+            frontends=[
+                FrontendConfig(framework=FrontendFramework.VUE, project_name="alias_origin")
+            ],
             options={
                 "backend.mode": "none",
                 "frontend.api_target_url": "http://localhost:9999",  # alias
@@ -388,9 +419,7 @@ class TestUpdateModeMatrix:
                     language=BackendLanguage.PYTHON,
                 ),
             ],
-            frontend=FrontendConfig(
-                framework=FrontendFramework.NONE, project_name="merge-test"
-            ),
+            frontends=[FrontendConfig(framework=FrontendFramework.NONE, project_name="merge-test")],
             options={
                 "middleware.rate_limit": True,
                 "middleware.correlation_id": "always-on",
@@ -489,9 +518,9 @@ class TestUpdateModeConflict:
                     language=BackendLanguage.PYTHON,
                 ),
             ],
-            frontend=FrontendConfig(
-                framework=FrontendFramework.NONE, project_name="conflict-test"
-            ),
+            frontends=[
+                FrontendConfig(framework=FrontendFramework.NONE, project_name="conflict-test")
+            ],
             options={"middleware.rate_limit": True},
             output_dir=str(tmp_path),
         )
@@ -580,9 +609,9 @@ class TestUpdateModeUserDeleted:
                     language=BackendLanguage.PYTHON,
                 ),
             ],
-            frontend=FrontendConfig(
-                framework=FrontendFramework.NONE, project_name="deleted-test"
-            ),
+            frontends=[
+                FrontendConfig(framework=FrontendFramework.NONE, project_name="deleted-test")
+            ],
             options={"middleware.rate_limit": True},
             output_dir=str(tmp_path),
         )
@@ -629,9 +658,7 @@ class TestUpdateModeUserModifiedOutput:
                     language=BackendLanguage.PYTHON,
                 ),
             ],
-            frontend=FrontendConfig(
-                framework=FrontendFramework.NONE, project_name="usermod"
-            ),
+            frontends=[FrontendConfig(framework=FrontendFramework.NONE, project_name="usermod")],
             options={"middleware.rate_limit": True},
             output_dir=str(tmp_path),
         )
@@ -672,9 +699,9 @@ class TestUpdateModeUserModifiedOutput:
                     language=BackendLanguage.PYTHON,
                 ),
             ],
-            frontend=FrontendConfig(
-                framework=FrontendFramework.NONE, project_name="usermod-skip"
-            ),
+            frontends=[
+                FrontendConfig(framework=FrontendFramework.NONE, project_name="usermod-skip")
+            ],
             options={"middleware.rate_limit": True},
             output_dir=str(tmp_path),
         )
@@ -713,9 +740,9 @@ class TestUpdateModeUserModifiedOutput:
                     language=BackendLanguage.PYTHON,
                 ),
             ],
-            frontend=FrontendConfig(
-                framework=FrontendFramework.NONE, project_name="usermod-over"
-            ),
+            frontends=[
+                FrontendConfig(framework=FrontendFramework.NONE, project_name="usermod-over")
+            ],
             options={"middleware.rate_limit": True},
             output_dir=str(tmp_path),
         )
@@ -764,9 +791,7 @@ class TestUpdateUninstallPath:
                     language=BackendLanguage.PYTHON,
                 ),
             ],
-            frontend=FrontendConfig(
-                framework=FrontendFramework.NONE, project_name="uninst"
-            ),
+            frontends=[FrontendConfig(framework=FrontendFramework.NONE, project_name="uninst")],
             options={"middleware.rate_limit": True, "platform.webhooks": True},
             output_dir=str(tmp_path),
         )

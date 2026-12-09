@@ -36,7 +36,8 @@ self-contained render). Plugins can also register at runtime via
 from __future__ import annotations
 
 import tomllib
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -83,6 +84,14 @@ class BackendApplicationTemplate:
             ``depends_on: <svc>: condition: service_healthy`` edge for each
             one that is actually rendered, so the service doesn't crash-loop
             racing an infra container that isn't up yet.
+        uses_database: ``False`` for a service shape with no database of its
+            own (e.g. Node ``http-service``): no database, migrate step or
+            DB URL is wired for it, and its template renders with
+            ``use_database=false``.
+        infra_env: The env the variant reads from an infra chart of the
+            per-service Helm layout, per chart (``redis``, ``keycloak``):
+            env name to its value against that chart's Service, credentials
+            as ``CHANGEME``. A ``redis`` URL gets the chart's password.
     """
 
     language: LanguageKey
@@ -92,6 +101,8 @@ class BackendApplicationTemplate:
     supported: bool = True
     base_template_dir: str = ""
     requires_services: tuple[str, ...] = ()
+    uses_database: bool = True
+    infra_env: Mapping[str, Mapping[str, str]] = field(default_factory=dict, hash=False)
 
 
 BACKEND_APPLICATION_TEMPLATES: dict[tuple[LanguageKey, str], BackendApplicationTemplate] = {}
@@ -113,6 +124,12 @@ def get_backend_application_template(
 ) -> BackendApplicationTemplate | None:
     """Return the variant for ``(language, variant)``, or ``None``."""
     return BACKEND_APPLICATION_TEMPLATES.get((language, variant))
+
+
+def backend_uses_database(language: LanguageKey, variant: str | None) -> bool:
+    """Whether a backend's app template owns a database (unknown variants do)."""
+    template = get_backend_application_template(language, variant or DEFAULT_BACKEND_TEMPLATE)
+    return template.uses_database if template is not None else True
 
 
 def available_backend_templates(language: LanguageKey) -> tuple[str, ...]:
@@ -209,6 +226,14 @@ def _discover_manifests() -> None:
         requires_services = (
             tuple(str(s) for s in requires_raw) if isinstance(requires_raw, list) else ()
         )
+        uses_database = template.get("uses_database", True)
+        if not isinstance(uses_database, bool):
+            # A string such as "false" would read as true and wire a database: skip the
+            # manifest like any other malformed one rather than guess.
+            continue
+        infra_env = template.get("infra_env", {})
+        if not _is_infra_env(infra_env):
+            continue
         register_backend_application_template(
             BackendApplicationTemplate(
                 language=language,
@@ -218,8 +243,18 @@ def _discover_manifests() -> None:
                 supported=bool(template.get("supported", True)),
                 base_template_dir=str(template.get("base", "")),
                 requires_services=requires_services,
+                uses_database=uses_database,
+                infra_env=infra_env,
             )
         )
+
+
+def _is_infra_env(value: object) -> bool:
+    """Whether a manifest's ``infra_env`` maps each chart to a table of string env values."""
+    return isinstance(value, dict) and all(
+        isinstance(env, dict) and all(isinstance(v, str) for v in env.values())
+        for env in value.values()
+    )
 
 
 def _discover() -> None:

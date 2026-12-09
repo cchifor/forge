@@ -34,6 +34,7 @@ from forge.config import (
     BACKEND_REGISTRY,
     BackendConfig,
     BackendLanguage,
+    FrontendConfig,
     FrontendFramework,
     ProjectConfig,
     frontend_uses_subdirectory,
@@ -41,8 +42,14 @@ from forge.config import (
     validate_slug,
 )
 from forge.docker_manager import (
+    DEV_STACK_COMMAND,
+    append_dev_server_readme,
+    helm_realm_json,
     render_compose,
+    render_db_app_role_script,
+    render_dev_overlay,
     render_frontend_dockerfile,
+    render_frontend_dockerignore,
     render_init_db,
     render_keycloak_realm,
     render_nginx_conf,
@@ -68,7 +75,7 @@ from forge.reports import (
     NextAction,
     SkippedToolchain,
 )
-from forge.sync.forge_to_project import apply_features, apply_project_features
+from forge.sync.forge_to_project import apply_features, apply_project_features, frontend_targets
 from forge.sync.provenance import ProvenanceCollector
 from forge.synthesis import PlatformSynthesis, compute_platform_synthesis
 
@@ -94,6 +101,7 @@ _PLATFORM_AUTH_MIDDLEWARE: dict[BackendLanguage, str] = {
     BackendLanguage.PYTHON: "platform_auth_python_middleware",
     BackendLanguage.NODE: "platform_auth_node_middleware",
     BackendLanguage.RUST: "platform_auth_rust_middleware",
+    BackendLanguage.GO: "platform_auth_go_middleware",
 }
 
 # The per-backend dependency manifest the deps applier appends to. Together
@@ -104,6 +112,7 @@ _BACKEND_MANIFEST_BY_LANG: dict[BackendLanguage, str] = {
     BackendLanguage.PYTHON: "pyproject.toml",
     BackendLanguage.NODE: "package.json",
     BackendLanguage.RUST: "Cargo.toml",
+    BackendLanguage.GO: "go.mod",
 }
 
 
@@ -222,11 +231,14 @@ def generate(
     # it is joined onto any path (staging, dry-run temp dir, or final root).
     validate_slug(config.project_slug)
     # Same defence for the UI kit: an unknown or unselectable kit would render
-    # the default kit's files while the recipe and manifest record the other.
-    if config.frontend is not None:
-        from forge.ui_kits import check_kit  # noqa: PLC0415
+    # the default kit's files while the recipe and manifest record the other,
+    # and a kit with settings it cannot render (chat, a layout) would render
+    # two variants of the same file.
+    if config.frontends:
+        from forge.ui_kits import check_frontend  # noqa: PLC0415
 
-        check_kit(config.frontend)
+        for fc in config.frontends:
+            check_frontend(fc)
 
     if dry_run:
         # dry_run: generate into a throwaway temp dir as before.
@@ -344,6 +356,7 @@ def _run_generation_phases(
         registry_path = render_service_registry(config, synthesis, project_root)
         if registry_path is not None:
             collector.record(registry_path, origin="base-template")
+    copy_helm_chart_files(config, plan.option_values, project_root, collector)
     # Per-backend toolchain (install/verify/post_generate) — deferred to HERE,
     # after _apply_project_scope, so project-scoped workspace members (the
     # ``platform_auth_sdk_*`` SDKs under ``packages/``) and the workspace-root
@@ -486,6 +499,8 @@ def _generate_backends(
             # port-wired branch that would fail to compile if the module
             # isn't on disk. (Codex Phase B round 1 finding.)
             includes_error_envelope = any(rf.fragment.name == "error_port" for rf in plan.ordered)
+            from forge.config._topology import db_app_role as _db_app_role  # noqa: PLC0415
+
             _generate_single_backend(
                 bc,
                 backend_template_dir,
@@ -493,6 +508,7 @@ def _generate_backends(
                 quiet,
                 include_platform_auth=includes_platform_auth,
                 include_error_envelope=includes_error_envelope,
+                db_app_role=_db_app_role(bc, plan.option_values, config.database_mode),
                 base_template_dir=backend_base_dir,
                 dry_run=dry_run,
             )
@@ -632,15 +648,16 @@ def _generate_frontend_phase(
         if not quiet:
             print(msg)
 
-    # 2. Generate frontend
-    if config.frontend and config.frontend.framework != FrontendFramework.NONE:
-        _log(f"  Generating {config.frontend.framework.value} frontend ...")
+    # 2. Generate every frontend, the primary first
+    for fc in config.active_frontends:
+        named = "" if config.is_primary_frontend(fc) else f" '{fc.name}'"
+        _log(f"  Generating {fc.framework.value} frontend{named} ...")
         with phase_timer(
             _logger,
             "generate.copier.frontend",
-            framework=config.frontend.framework.value,
+            framework=fc.framework.value,
         ):
-            _generate_frontend(config, project_root, quiet=quiet, dry_run=dry_run)
+            _generate_frontend(config, project_root, quiet=quiet, dry_run=dry_run, frontend=fc)
 
 
 def _synthesize_platform(
@@ -724,6 +741,10 @@ def _render_docker_stack(
         if need_multi_backend_init or config.include_keycloak:
             _log("  Rendering init-db.sh ...")
             render_init_db(config, project_root, synthesis=synthesis)
+        from forge.config._topology import db_app_role  # noqa: PLC0415
+
+        if any(db_app_role(bc, plan.option_values, config.database_mode) for bc in config.backends):
+            render_db_app_role_script(config, project_root)
         # Copy auth infrastructure if Keycloak is enabled
         if config.include_keycloak:
             # Render Keycloak realm JSON
@@ -761,7 +782,7 @@ def _generate_frontend_extras(
         if not quiet:
             print(msg)
 
-    # 4. Generate Playwright e2e tests
+    # 4. Generate Playwright e2e tests — the root harness drives the primary app
     if (
         config.frontend
         and config.frontend.framework != FrontendFramework.NONE
@@ -770,22 +791,35 @@ def _generate_frontend_extras(
         _log("  Generating Playwright e2e tests ...")
         _generate_e2e_tests(config, project_root, quiet=quiet, dry_run=dry_run)
 
-    # 5. Render frontend Dockerfile and nginx.conf — built-ins always, and
-    # node-based plugin frontends (npm build → nginx static serve). A
+    # 5. Render each frontend's Dockerfile and nginx.conf — built-ins always,
+    # and node-based plugin frontends (npm build → nginx static serve). A
     # non-node plugin frontend ships its OWN deploy assets in its template
     # (forge can't presume the build tooling), so skip forge's Node/nginx
     # render for it.
-    if config.frontend and config.frontend.framework != FrontendFramework.NONE:
-        fw = config.frontend.framework
-        from forge.config import FRONTEND_SPECS  # noqa: PLC0415
+    from forge.config import FRONTEND_SPECS  # noqa: PLC0415
 
-        _spec = FRONTEND_SPECS.get(fw.value)
+    for fc in config.active_frontends:
+        _spec = FRONTEND_SPECS.get(fc.framework.value)
         forge_renders_deploy = _spec is None or _spec.node_based
         if forge_renders_deploy:
             _log("  Rendering frontend Dockerfile ...")
-            frontend_dir = project_root / "apps" / config.frontend_slug
-            render_frontend_dockerfile(config, frontend_dir)
-            render_nginx_conf(config, frontend_dir)
+            frontend_dir = project_root / "apps" / fc.name
+            render_frontend_dockerfile(config, frontend_dir, fc)
+            render_frontend_dockerignore(config, frontend_dir, fc)
+            render_nginx_conf(config, frontend_dir, fc)
+            if fc.dev_server:
+                append_dev_server_readme(config, frontend_dir, fc)
+    if any(fc.dev_server for fc in config.active_frontends):
+        _log("  Rendering docker-compose.dev.yaml ...")
+        render_dev_overlay(config, project_root)
+
+
+def _vue_ui_kit(config: ProjectConfig) -> str | None:
+    """The project's Vue UI kit, which selects a fragment's ``files-<kit>/`` tree."""
+    frontend = config.frontend
+    if frontend is None or frontend.framework != FrontendFramework.VUE:
+        return None
+    return frontend.ui_kit
 
 
 def _apply_project_scope(
@@ -824,21 +858,16 @@ def _apply_project_scope(
     with phase_timer(_logger, "generate.apply_project_features"):
         from forge.config._topology import compute_topology  # noqa: PLC0415
 
-        _has_frontend = (
-            config.frontend is not None and config.frontend.framework != FrontendFramework.NONE
-        )
         apply_project_features(
             project_root,
             plan.ordered,
             quiet=quiet,
             collector=collector,
             option_values=plan.option_values,
-            frontend_framework=(
-                config.frontend.framework if config.frontend else FrontendFramework.NONE
-            ),
             # Frontend-targeted project fragments (layered components, auth Vue
-            # fragments) emit into the active app at apps/<slug>/, not the root.
-            frontend_dir=(project_root / "apps" / config.frontend_slug if _has_frontend else None),
+            # fragments) emit into every app at apps/<name>/ that can take them,
+            # each with its own UI kit — not the root.
+            frontends=frontend_targets(config, project_root),
             # So project-level templates (e.g. the Helm chart values.yaml) that
             # render {{ server_port }} pick up the primary backend's port.
             primary_server_port=(config.backend.server_port if config.backend else None),
@@ -847,19 +876,8 @@ def _apply_project_scope(
             # INTERNAL_SERVICE_URL_*, APP__EVENTS__BUS_URL) lands in the Helm
             # values too — not just docker-compose. (audit #5)
             topology=compute_topology(config, plan, synthesis=synthesis),
+            ui_kit=_vue_ui_kit(config),
         )
-
-    # Bundle the Keycloak realm into the Helm chart's files/ so the in-cluster
-    # realm-sync Job can mount it via ``.Files.Get``. Only for a kubernetes
-    # deploy target with keycloak — the realm JSON was rendered into
-    # deploy/infra/ in the docker phase above.
-    if plan.option_values.get("deploy.target") == "kubernetes":
-        _realm = project_root / "deploy" / "infra" / "keycloak-realm.json"
-        if _realm.is_file():
-            _realm_dst = project_root / "deploy" / "helm" / "files" / "keycloak-realm.json"
-            _realm_dst.parent.mkdir(parents=True, exist_ok=True)
-            _realm_dst.write_text(_realm.read_text(encoding="utf-8"), encoding="utf-8")
-            collector.record(_realm_dst, origin="base-template")
 
     # Drop shared quality-signal files (.editorconfig, .gitignore, CI, pre-commit)
     # if the per-template generators haven't already provided them.
@@ -890,6 +908,69 @@ def _apply_project_scope(
         ) from exc
 
 
+def helm_chart_files(
+    config: ProjectConfig, option_values: dict[str, Any], project_root: Path
+) -> dict[str, bytes]:
+    """What the Helm charts read with ``.Files.Get``, by project path, from where compose has it.
+
+    The umbrella chart takes the Keycloak realm and the runtime-role script
+    under ``deploy/helm/files/``; deploy.helm_layout=per_service puts the realm
+    in the keycloak chart, the script in each backend chart whose migration
+    creates a runtime role, and the S2S client registry in the gatekeeper chart.
+    Read once the realm and the registry are rendered, by generation and by the
+    update.
+    """
+    if option_values.get("deploy.target") != "kubernetes":
+        return {}
+    from forge.config._topology import db_app_role  # noqa: PLC0415
+
+    per_service = option_values.get("deploy.helm_layout") == "per_service"
+    infra = project_root / "deploy" / "infra"
+    copies = (
+        (infra / "keycloak-realm.json", ["keycloak" if per_service else ""]),
+        (
+            project_root / "deploy" / "compose" / "db-app-role.sh",
+            [
+                bc.name
+                for bc in config.backends
+                if db_app_role(bc, option_values, config.database_mode)
+            ]
+            if per_service
+            else [""],
+        ),
+        (
+            infra / "gatekeeper" / "secrets" / "service_registry.yaml",
+            ["gatekeeper"] if per_service else [],
+        ),
+    )
+    files: dict[str, bytes] = {}
+    for src, charts in copies:
+        if not src.is_file():
+            continue
+        body = (
+            helm_realm_json(config, src.read_text(encoding="utf-8")).encode()
+            if src.suffix == ".json"
+            else src.read_bytes()
+        )
+        for chart in charts:
+            files[(Path("deploy") / "helm" / chart / "files" / src.name).as_posix()] = body
+    return files
+
+
+def copy_helm_chart_files(
+    config: ProjectConfig,
+    option_values: dict[str, Any],
+    project_root: Path,
+    collector: ProvenanceCollector,
+) -> None:
+    """Write :func:`helm_chart_files` into a freshly generated project."""
+    for rel, body in helm_chart_files(config, option_values, project_root).items():
+        dst = project_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(body)
+        collector.record(dst, origin="base-template")
+
+
 def _finalize(
     config: ProjectConfig,
     plan: ResolvedPlan,
@@ -912,7 +993,13 @@ def _finalize(
             *project_root.glob("services/*"),
             *project_root.glob("apps/*"),
         ]:
-            for filename in ("uv.lock", "package-lock.json", "Cargo.lock", "pubspec.lock"):
+            for filename in (
+                "uv.lock",
+                "package-lock.json",
+                "Cargo.lock",
+                "go.sum",
+                "pubspec.lock",
+            ):
                 lockfile = directory / filename
                 if lockfile.is_file():
                     collector.record(lockfile, origin="base-template")
@@ -1150,13 +1237,14 @@ def _write_forge_toml(
         spec = BACKEND_REGISTRY[resolve_backend_language(lang)]
         templates[lang] = spec.template_dir
         template_versions[lang] = _resolve_template_version_for(spec.template_dir, spec.version)
-    if config.frontend and config.frontend.framework != FrontendFramework.NONE:
-        fw = config.frontend.framework
+    # Every frontend framework of the project, as for backend languages: a
+    # Svelte app beside a Vue primary is update-checked against its own template.
+    from forge.config import FRONTEND_SPECS  # noqa: PLC0415
+
+    for fw in sorted({fc.framework for fc in config.active_frontends}, key=lambda f: f.value):
         # Built-in frontends dispatch via TEMPLATE_DIRS; plugin frontends carry
         # their template_dir on the registered FrontendSpec. Resolve either so
         # the frontend is recorded in [forge.templates] (required for --update).
-        from forge.config import FRONTEND_SPECS  # noqa: PLC0415
-
         frontend_spec = FRONTEND_SPECS.get(fw.value)
         template_dir = TEMPLATE_DIRS.get(fw) or (
             frontend_spec.template_dir if frontend_spec is not None else None
@@ -1225,7 +1313,7 @@ def _write_forge_toml(
     # That inference can be wrong (matrix sandboxes with stale
     # ``apps/`` subdirs, monorepos that ship multiple frontends side-
     # by-side), so populate it from the typed config at write time.
-    frontend_data = _frontend_manifest_data(config)
+    frontends_data = _frontend_manifest_data(config)
 
     write_forge_toml(
         project_root / "forge.toml",
@@ -1237,31 +1325,32 @@ def _write_forge_toml(
         provenance=provenance,
         merge_blocks=merge_blocks,
         template_versions=template_versions,
-        frontend=frontend_data,
+        frontends=frontends_data,
         platform_template=config.platform_template,
     )
 
 
 def _frontend_manifest_data(config: ProjectConfig):
-    """Return the v4 ``[forge.frontend]`` manifest payload for ``config``.
+    """Return the manifest records of every rendered frontend, the primary first.
 
-    Returns ``None`` when the project is backend-only (no frontend
-    framework, or framework set to ``NONE``) so ``write_forge_toml``
-    omits the table — matches the read-side contract that "no frontend"
-    is expressed by absent table OR ``framework == "none"``.
+    Empty when the project is backend-only (no frontend, or framework
+    ``NONE``) so ``write_forge_toml`` omits ``[forge.frontend]`` — matches
+    the read-side contract that "no frontend" is expressed by an absent
+    table OR ``framework == "none"``.
     """
     from forge.sync.manifest import ForgeFrontendData  # noqa: PLC0415
-
-    if config.frontend is None or config.frontend.framework == FrontendFramework.NONE:
-        return None
     from forge.ui_kits import applies_to  # noqa: PLC0415
 
-    return ForgeFrontendData(
-        framework=config.frontend.framework.value,
-        app_dir=f"apps/{config.frontend_slug}",
-        layout=config.frontend.layout,
-        # Only templates with kits record one; Svelte/Flutter manifests stay as they were.
-        ui_kit=config.frontend.ui_kit if applies_to(config.frontend.framework) else "",
+    return tuple(
+        ForgeFrontendData(
+            framework=fc.framework.value,
+            app_dir=f"apps/{fc.name}",
+            layout=fc.layout,
+            # Only templates with kits record one; Svelte/Flutter manifests stay as they were.
+            ui_kit=fc.ui_kit if applies_to(fc.framework) else "",
+            dev_server=fc.dev_server,
+        )
+        for fc in config.active_frontends
     )
 
 
@@ -1423,6 +1512,7 @@ def _generate_single_backend(
     *,
     include_platform_auth: bool = False,
     include_error_envelope: bool = False,
+    db_app_role: str = "",
     base_template_dir: str = "",
     dry_run: bool = False,
 ) -> Path:
@@ -1440,6 +1530,7 @@ def _generate_single_backend(
         bc,
         include_platform_auth=include_platform_auth,
         include_error_envelope=include_error_envelope,
+        db_app_role=db_app_role,
     )
     dst.mkdir(parents=True, exist_ok=True)
     if base_template_dir:
@@ -1451,16 +1542,22 @@ def _generate_single_backend(
 
 
 def _generate_frontend(
-    config: ProjectConfig, project_root: Path, quiet: bool = False, dry_run: bool = False
+    config: ProjectConfig,
+    project_root: Path,
+    quiet: bool = False,
+    dry_run: bool = False,
+    *,
+    frontend: FrontendConfig | None = None,
 ) -> Path:
-    """Generate frontend using Copier."""
-    if config.frontend is None:
+    """Generate one frontend (default: the primary) into ``apps/<name>`` using Copier."""
+    fc = frontend or config.frontend
+    if fc is None:
         raise GeneratorError("_generate_frontend called without a frontend configured")
-    fw = config.frontend.framework
+    fw = fc.framework
     # Layout dispatch: a registered LayoutVariant selects the template dir for
     # the chosen (framework, layout). Built-ins always have a variant; anything
     # without one falls back to the legacy framework template (plugin frontends).
-    layout_name = config.frontend.layout or DEFAULT_LAYOUT
+    layout_name = fc.layout or DEFAULT_LAYOUT
     variant = get_layout_variant(fw, layout_name)
     template_dir = variant.template_dir if variant is not None else TEMPLATE_DIRS.get(fw)
     if template_dir is None:
@@ -1475,7 +1572,7 @@ def _generate_frontend(
     if template_dir is None:
         raise GeneratorError(f"No template for framework {fw.value!r} (layout {layout_name!r})")
 
-    ctx = variable_mapper.frontend_context(config)
+    ctx = variable_mapper.frontend_context(config, fc)
     if fw in {FrontendFramework.VUE, FrontendFramework.SVELTE}:
         # Copier still installs dependencies and prepares the template. Checks
         # need the API clients/protocols emitted by later composition phases.
@@ -1486,7 +1583,7 @@ def _generate_frontend(
     # inner directory name (Flutter's ``{{project_slug}}/``) and need
     # dst_path set to the parent.
     uses_subdir = frontend_uses_subdirectory(fw)
-    app_dir = project_root / "apps" / config.frontend_slug
+    app_dir = project_root / "apps" / fc.name
     dst = app_dir if uses_subdir else project_root / "apps"
     dst.mkdir(parents=True, exist_ok=True)
     base_dir = variant.base_template_dir if variant is not None else ""
@@ -1497,13 +1594,11 @@ def _generate_frontend(
         # Phase-0 PoC. Self-contained variants (base_dir == "") skip this.
         _run_copier(TEMPLATES_DIR / base_dir, dst, ctx, quiet, skip_tasks=True, dry_run=dry_run)
     _run_copier(TEMPLATES_DIR / template_dir, dst, ctx, quiet, dry_run=dry_run)
-    if dry_run and config.frontend.framework in {FrontendFramework.VUE, FrontendFramework.SVELTE}:
+    if dry_run and fw in {FrontendFramework.VUE, FrontendFramework.SVELTE}:
         import sys
 
         relative = (
-            "scripts/post_generate.py"
-            if config.frontend.framework == FrontendFramework.VUE
-            else "_build/post_generate.py"
+            "scripts/post_generate.py" if fw == FrontendFramework.VUE else "_build/post_generate.py"
         )
         script = app_dir / relative
         if script.is_file():
@@ -1536,21 +1631,21 @@ def _run_frontend_checks(
     Copier's setup hook installs dependencies once, but cannot check sources
     that Forge has not emitted yet. Quiet mode suppresses progress, not checks.
     """
-    frontend = config.frontend
-    if dry_run or frontend is None:
+    if dry_run:
         return
-    scripts = {
-        FrontendFramework.VUE: ("lint", "build"),  # build includes vue-tsc
-        FrontendFramework.SVELTE: ("check", "lint", "build"),
-    }.get(frontend.framework, ())
-    for script in scripts:
-        _run_backend_cmd(
-            project_root / "apps" / config.frontend_slug,
-            [frontend.package_manager, "run", script],
-            f"Frontend {frontend.framework.value} {script}",
-            required=True,
-            quiet=quiet,
-        )
+    for frontend in config.active_frontends:
+        scripts = {
+            FrontendFramework.VUE: ("lint", "build"),  # build includes vue-tsc
+            FrontendFramework.SVELTE: ("check", "lint", "build"),
+        }.get(frontend.framework, ())
+        for script in scripts:
+            _run_backend_cmd(
+                project_root / "apps" / frontend.name,
+                [frontend.package_manager, "run", script],
+                f"Frontend {frontend.framework.value} {script}",
+                required=True,
+                quiet=quiet,
+            )
 
 
 def _run_backend_cmd(
@@ -1815,13 +1910,25 @@ def _populate_report(
     if config.backends or (
         config.frontend is not None and config.frontend.framework != FrontendFramework.NONE
     ):
-        report.add_next_action(
-            NextAction(
-                command="docker compose up",
-                description="Start the generated stack (Postgres, services, frontend).",
-                cwd=".",
+        if any(fc.dev_server for fc in config.active_frontends):
+            report.add_next_action(
+                NextAction(
+                    command=DEV_STACK_COMMAND,
+                    description=(
+                        "Start the generated stack with the frontend as a Vite dev server "
+                        "(hot reload; needs Docker Compose 2.39.4+)."
+                    ),
+                    cwd=".",
+                )
             )
-        )
+        else:
+            report.add_next_action(
+                NextAction(
+                    command="docker compose up",
+                    description="Start the generated stack (Postgres, services, frontend).",
+                    cwd=".",
+                )
+            )
     report.add_next_action(
         NextAction(
             command="forge --update",

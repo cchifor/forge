@@ -26,7 +26,7 @@ from forge.variable_mapper import (
     ("language", "version_attr", "version_value"),
     [
         (BackendLanguage.PYTHON, "python_version", "3.13"),
-        (BackendLanguage.NODE, "node_version", "22"),
+        (BackendLanguage.NODE, "node_version", "26"),
         (BackendLanguage.RUST, "rust_edition", "2024"),
     ],
 )
@@ -105,7 +105,7 @@ def _make_config(framework=FrontendFramework.VUE, **fe_overrides):
     return ProjectConfig(
         project_name="Test App",
         backends=[bc],
-        frontend=fc,
+        frontends=[fc],
         include_keycloak=True,
         keycloak_port=8080,
     )

@@ -41,10 +41,14 @@ Template-level updates (1.2.0+):
 from __future__ import annotations
 
 import logging
+import shutil
+import tempfile
+from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from forge.backend_app_templates import BACKEND_APPLICATION_TEMPLATES, DEFAULT_BACKEND_TEMPLATE
 from forge.capability_resolver import ResolvedPlan, resolve
 from forge.config import (
     BACKEND_REGISTRY,
@@ -69,9 +73,11 @@ from forge.sync.forge_to_project.uninstaller import (
     uninstall_fragment,
 )
 from forge.sync.forge_to_project.updater._merge_driver import (
+    FrontendTarget,
     _apply_fragment,
     apply_features,
     apply_project_features,
+    frontend_targets,
 )
 from forge.sync.forge_to_project.updater._template_render import _build_template_update_tasks
 from forge.sync.lock import acquire_lock
@@ -181,19 +187,14 @@ def _update_locked(
         current_version = "0.0.0+unknown"
 
     backends = _infer_backends(project_root, manifest_frontend=data.frontend)
-    # cast: a plugin frontend resolves to a _PluginFramework sentinel that
-    # behaves like a FrontendFramework member at runtime (==, .value) but isn't
-    # statically one; downstream consumers treat it uniformly.
-    frontend_framework = cast("FrontendFramework", _frontend_framework_from_manifest(data.frontend))
-    # ``has_recorded_frontend`` covers both the built-in framework
-    # case (Vue / Svelte / Flutter — ``frontend_framework`` lights up)
-    # and plugin frontends (``frontend.framework`` is set but doesn't
-    # map onto the :class:`FrontendFramework` enum). An explicit
+    # ``has_recorded_frontend`` covers both the built-in frameworks
+    # (Vue / Svelte / Flutter) and plugin frontends (``framework`` is set
+    # but doesn't map onto the :class:`FrontendFramework` enum). An explicit
     # ``framework = "none"`` reading is treated as no-frontend (the
     # manifest documents ``"none"`` as the explicit "no frontend
     # layer" marker).
-    has_recorded_frontend = bool(data.frontend.framework) and (
-        data.frontend.framework != FrontendFramework.NONE.value
+    has_recorded_frontend = any(
+        fe.framework and fe.framework != FrontendFramework.NONE.value for fe in data.frontends
     )
     if not backends and not has_recorded_frontend:
         # Genuinely empty project — no services/<backend>/ AND no
@@ -237,9 +238,15 @@ def _update_locked(
             )
         )
 
+    # The recorded frontends are attached before resolving, so the resolver gates
+    # frontend-targeted fragments and checks UI kits exactly as generate does;
+    # the topology-aware Helm chart and codegen below need them too.
+    recorded = _recorded_frontends(project_root, data)
     config = ProjectConfig(
         project_name=data.project_name or project_root.name,
         backends=resolver_backends,
+        frontends=[fc for fc, _ in recorded],
+        include_keycloak=_recorded_keycloak(project_root, data),
         options=dict(data.options),
         # Carry origins through so the resolver can distinguish user-set
         # options from defaulted-but-persisted ones. Without this, a
@@ -558,15 +565,6 @@ def _update_locked(
                     "project-scope fragment(s) (no backend to host them)"
                 )
 
-    # Attach the recorded frontend BEFORE computing deployment topology (and
-    # before codegen below): the updater builds ``config`` without a frontend
-    # (the resolver doesn't need one), but the topology-aware Helm chart needs
-    # ``has_frontend`` to be correct on ``forge --update``.
-    if config.frontend is None and frontend_framework != FrontendFramework.NONE:
-        config.frontend = FrontendConfig(
-            framework=frontend_framework, project_name=config.project_name
-        )
-
     from forge.config._topology import compute_topology  # noqa: PLC0415
     from forge.synthesis import compute_platform_synthesis  # noqa: PLC0415
 
@@ -575,6 +573,15 @@ def _update_locked(
     # matching the generate path (and docker-compose). (audit #5)
     _synthesis = compute_platform_synthesis(config, plan)
 
+    # The manifest does not record depends_on, so the synthesized S2S registry
+    # cannot be rendered again without the audience grants: the project's
+    # registry stays as it is, kept from the gatekeeper fragment's placeholder,
+    # and is rendered only when missing. The Helm charts then get the realm, the
+    # runtime-role script and the registry, decided on as the fragments' files are.
+    from forge.docker_manager import render_service_registry  # noqa: PLC0415
+    from forge.generator import helm_chart_files  # noqa: PLC0415
+
+    held = _hold(project_root, collector, _SERVICE_REGISTRY) if _synthesis is not None else None
     apply_project_features(
         project_root,
         project_apply_plan,
@@ -583,19 +590,41 @@ def _update_locked(
         file_baselines=file_baselines,
         collector=collector,
         option_values=plan.option_values,
-        frontend_framework=frontend_framework,
         # Route frontend-targeted fragments into the recorded frontend app on
         # update, exactly like generate (generator.py). Without an app dir they
         # would be skipped; the updater once passed None and orphaned every
         # component fragment's files/src/... tree at the project root.
-        frontend_dir=frontend_app_dir(project_root, data.frontend, frontend_framework),
+        frontends=frontend_targets(
+            config,
+            project_root,
+            app_dirs={fc.name: app_dir for fc, app_dir in recorded},
+        ),
         # Keep the topology-aware Helm chart current on --update: per-backend
         # ports flow through ``topology``; ``primary_server_port`` covers any
         # residual single-port ``{{ server_port }}`` usage (the updater used to
         # pass None here, pinning the chart to the proxy default port).
         primary_server_port=(config.backend.server_port if config.backend else None),
         topology=compute_topology(config, plan, synthesis=_synthesis),
+        ui_kit=(
+            config.frontend.ui_kit
+            if config.frontend and config.frontend.framework == FrontendFramework.VUE
+            else None
+        ),
     )
+    if held is not None:
+        _put_back(held, collector)
+        if held.body is None:
+            registry_path = render_service_registry(config, _synthesis, project_root)
+            if registry_path is not None:
+                collector.record(registry_path, origin="base-template")
+    staging = Path(tempfile.mkdtemp(prefix="forge-update-"))
+    try:
+        for rel, body in helm_chart_files(config, plan.option_values, project_root).items():
+            (staging / rel).parent.mkdir(parents=True, exist_ok=True)
+            (staging / rel).write_bytes(body)
+        _apply_rendered(staging, project_root, update_mode, file_baselines, collector)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
     # Re-run schema-driven codegen so template/codegen changes reach existing
     # projects on ``forge --update`` (historically codegen ran only at fresh
@@ -671,10 +700,9 @@ def _update_locked(
     # manifest's ``[forge.template_versions]`` so a subsequent update
     # sees no delta (until the next bump). Failed / skipped tasks leave
     # the project's recorded version untouched.
-    next_template_versions: dict[str, str] = dict(data.template_versions)
-    for entry in template_update_outcomes:
-        if entry["status"] in ("applied", "conflict"):
-            next_template_versions[str(entry["language"])] = str(entry["current_version"])
+    next_template_versions = _next_template_versions(
+        data.template_versions, template_update_outcomes
+    )
 
     # Preserve user-set origins from the existing manifest; any path
     # the resolver introduces this run (new options added to the
@@ -724,7 +752,7 @@ def _update_locked(
         provenance=collector.as_dict(),
         merge_blocks=collector.merge_blocks_as_dict(),
         template_versions=next_template_versions,
-        frontend=data.frontend,
+        frontends=data.frontends,
     )
 
     return {
@@ -742,6 +770,99 @@ def _update_locked(
         "file_conflicts": file_conflicts,
         "template_updates": template_update_outcomes,
     }
+
+
+_SERVICE_REGISTRY = "deploy/infra/gatekeeper/secrets/service_registry.yaml"
+
+
+@dataclass(frozen=True)
+class _HeldFile:
+    """A project file, its provenance record and its sidecars as they were before the fragment pass."""
+
+    rel: str
+    body: bytes | None
+    record: ProvenanceRecord | None
+    sidecars: dict[Path, bytes]
+
+
+def _file_sidecars(path: Path) -> tuple[Path, Path]:
+    return path.with_name(path.name + ".forge-merge"), path.with_name(
+        path.name + ".forge-merge.bin"
+    )
+
+
+def _hold(project_root: Path, collector: ProvenanceCollector, rel: str) -> _HeldFile:
+    path = project_root / rel
+    return _HeldFile(
+        rel=rel,
+        body=path.read_bytes() if path.is_file() else None,
+        record=collector.records.get(rel),
+        sidecars={s: s.read_bytes() for s in _file_sidecars(path) if s.is_file()},
+    )
+
+
+def _put_back(held: _HeldFile, collector: ProvenanceCollector) -> None:
+    path = collector.project_root / held.rel
+    if held.body is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_bytes(held.body)
+    if held.record is None:
+        collector.records.pop(held.rel, None)
+    else:
+        collector.records[held.rel] = held.record
+    for sidecar in _file_sidecars(path):
+        if sidecar in held.sidecars:
+            sidecar.write_bytes(held.sidecars[sidecar])
+        else:
+            sidecar.unlink(missing_ok=True)
+
+
+def _apply_rendered(
+    staging: Path,
+    project_root: Path,
+    update_mode: UpdateMode,
+    file_baselines: dict[str, str],
+    collector: ProvenanceCollector,
+) -> None:
+    """Decide on each file rendered under ``staging`` as the file-copy applier does on a fragment's."""
+    from forge.appliers.files import _apply_one_file  # noqa: PLC0415
+
+    for src in sorted(p for p in staging.rglob("*") if p.is_file()):
+        dst = project_root / src.relative_to(staging)
+        outcome = _apply_one_file(
+            src_path=src,
+            dst_path=dst,
+            update_mode=update_mode,
+            baselines=file_baselines,
+            project_root=project_root,
+            collector=None,
+            fragment_name="forge",
+        )
+        if outcome.action in ("applied", "skipped-idempotent"):
+            collector.record(dst, origin="base-template")
+
+
+def _recorded_keycloak(project_root: Path, data: ForgeTomlData) -> bool:
+    """Whether the project was generated with Keycloak, which the manifest does not record.
+
+    Only generation with Keycloak renders the realm and the Keycloak image, and
+    the resolver turns a gatekeeper auth stack off without it, so the stack
+    recorded in the options is one more sign. A deleted realm file alone must
+    not turn auth off: this update would uninstall the stack.
+    """
+    from forge.capability_resolver import _provider_needs_keycloak  # noqa: PLC0415
+
+    realm = "deploy/infra/keycloak-realm.json"
+    return (
+        (project_root / realm).is_file()
+        or realm in data.provenance
+        or any(rel.startswith("deploy/infra/keycloak/") for rel in data.provenance)
+        or (
+            data.options.get("auth.mode") == "generate"
+            and _provider_needs_keycloak(data.options.get("auth.provider"))
+        )
+    )
 
 
 def _sidecar_paths(project_root: Path) -> set[Path]:
@@ -909,7 +1030,7 @@ def _infer_backends(
 
     Each ``services/<name>/`` is a backend. Language is inferred from the
     language-specific marker file present: ``pyproject.toml`` → python,
-    ``package.json`` → node, ``Cargo.toml`` → rust.
+    ``package.json`` → node, ``Cargo.toml`` → rust, ``go.mod`` → go.
 
     ``manifest_frontend`` (Initiative #3) is a no-op for built-in
     backend discovery — it's accepted so the harvester / planner /
@@ -929,6 +1050,7 @@ def _infer_backends(
         "pyproject.toml": BackendLanguage.PYTHON,
         "package.json": BackendLanguage.NODE,
         "Cargo.toml": BackendLanguage.RUST,
+        "go.mod": BackendLanguage.GO,
     }
 
     out: list[BackendConfig] = []
@@ -936,13 +1058,19 @@ def _infer_backends(
         if not backend_dir.is_dir():
             continue
         recovered_port = _recovered_server_port(backend_dir)
+        src_path = _copier_src_path(backend_dir)
+        plugin_lang = _resolve_language_from_src_path(src_path)
         matched = False
-        for marker, lang in markers.items():
+        # A plugin backend may share a built-in's manifest name (a Go plugin
+        # also writes go.mod); its recorded template wins over the marker.
+        is_plugin = plugin_lang is not None and not isinstance(plugin_lang, BackendLanguage)
+        for marker, lang in [] if is_plugin else markers.items():
             if (backend_dir / marker).is_file():
                 bc = BackendConfig(
                     name=backend_dir.name,
                     project_name=project_root.name,
                     language=lang,
+                    app_template=_recovered_app_template(backend_dir, lang),
                 )
                 if recovered_port is not None:
                     bc.server_port = recovered_port
@@ -951,16 +1079,15 @@ def _infer_backends(
                 break
         if matched:
             continue
-        # Plugin-backend fallback: a plugin language (e.g. ``go``) has no
-        # built-in marker file, so match the service's ``.copier-answers.yml``
+        # Plugin-backend fallback: match the service's ``.copier-answers.yml``
         # ``_src_path`` against a registered backend's ``template_dir``.
-        src_path = _copier_src_path(backend_dir)
-        plugin_lang = _resolve_language_from_src_path(src_path)
         if plugin_lang is not None:
+            language = cast("BackendLanguage", plugin_lang)
             bc = BackendConfig(
                 name=backend_dir.name,
                 project_name=project_root.name,
-                language=cast("BackendLanguage", plugin_lang),
+                language=language,
+                app_template=_recovered_app_template(backend_dir, language),
             )
             if recovered_port is not None:
                 bc.server_port = recovered_port
@@ -1027,6 +1154,38 @@ def _recovered_server_port(backend_dir: Path) -> int | None:
     if isinstance(port, str) and port.isdigit():
         return int(port)
     return None
+
+
+def _recovered_app_template(backend_dir: Path, language: BackendLanguage) -> str:
+    """Recover a backend's ``app_template`` from its ``.copier-answers.yml``.
+
+    The answers record the template that rendered the service (``_src_path``)
+    and, for a template without a database, ``use_database: false``. Rebuilt as
+    the default ``crud-service``, an ``http-service`` would get the database
+    fragments and the ``items`` feature back on ``forge --update``, and a
+    ``worker`` the HTTP middleware. A service that matches no single
+    registered template keeps the default.
+    """
+    data = _copier_answers(backend_dir) or {}
+    src = data.get("_src_path")
+    if not isinstance(src, str) or not src:
+        return DEFAULT_BACKEND_TEMPLATE
+
+    uses_database = data.get("use_database") is not False
+    matches = [
+        template.variant
+        for (lang, _), template in BACKEND_APPLICATION_TEMPLATES.items()
+        if lang == language
+        and template.uses_database == uses_database
+        and _names_template_dir(src, template.template_dir)
+    ]
+    return matches[0] if len(matches) == 1 else DEFAULT_BACKEND_TEMPLATE
+
+
+def _names_template_dir(src: str, template_dir: str) -> bool:
+    """Whether a recorded ``_src_path`` is ``template_dir`` (relative to the templates root, or absolute)."""
+    parts = Path(template_dir).parts
+    return Path(src).parts[-len(parts) :] == parts
 
 
 def _resolve_language_from_src_path(src: str | None):
@@ -1138,6 +1297,64 @@ def frontend_app_dir(
     return project_root / (frontend.app_dir or "apps/frontend")
 
 
+def _recorded_frontends(
+    project_root: Path,
+    data: ForgeTomlData,
+) -> list[tuple[FrontendConfig, Path]]:
+    """Every frontend ``forge.toml`` records, with its app directory, the primary first.
+
+    Each :class:`FrontendConfig` carries the manifest's framework and UI kit,
+    the name of its app directory and, from the app's Copier answers, whether
+    it has the AI chat. A framework this forge does not know is skipped, as
+    :func:`_frontend_framework_from_manifest` describes. Shared by
+    ``forge --update`` and ``--plan-update`` so both see the frontends the
+    generator rendered.
+    """
+    recorded: list[tuple[FrontendConfig, Path]] = []
+    for i, entry in enumerate(data.frontends):
+        framework = _frontend_framework_from_manifest(entry)
+        app_dir = frontend_app_dir(project_root, entry, framework)
+        if app_dir is None:
+            continue
+        # cast: a plugin frontend's sentinel behaves like a member (see update_project).
+        frontend = FrontendConfig(
+            framework=cast("FrontendFramework", framework),
+            project_name=data.project_name or project_root.name,
+            name=app_dir.name,
+            # Distinct ports, as the builder gives each entry; nothing on the
+            # update path renders them.
+            server_port=5173 + i,
+        )
+        if framework == FrontendFramework.VUE:
+            # The recorded Vue UI kit selects fragments' files-<kit>/ trees.
+            if entry.ui_kit:
+                frontend.ui_kit = entry.ui_kit
+            frontend.dev_server = entry.dev_server
+            # A Vue app with the chat is served without the content-security
+            # policy (forge.frontend_csp), which the Helm chart's values carry.
+            frontend.include_chat = _recorded_include_chat(app_dir)
+        recorded.append((frontend, app_dir))
+    return recorded
+
+
+def _recorded_include_chat(app_dir: Path | None) -> bool:
+    """Whether the frontend app was generated with the AI chat.
+
+    ``forge.toml`` does not record ``include_chat``; the app's Copier answers
+    do. A missing or unreadable answers file reads as no chat, the
+    :class:`FrontendConfig` default.
+    """
+    if app_dir is None:
+        return False
+    import yaml  # noqa: PLC0415
+
+    try:
+        answers = yaml.safe_load((app_dir / ".copier-answers.yml").read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return False
+    return isinstance(answers, dict) and answers.get("include_chat") is True
+
+
 def _frontend_framework_from_manifest(
     frontend: ForgeFrontendData,
 ) -> FrontendFramework | _PluginFramework:
@@ -1167,6 +1384,26 @@ def _frontend_framework_from_manifest(
         return FrontendFramework.NONE
 
 
+def _next_template_versions(
+    recorded: dict[str, str],
+    outcomes: list[dict[str, object]],
+) -> dict[str, str]:
+    """The template versions to record after this run's re-renders.
+
+    A template renders every app or service of its framework or language; its
+    version moves only when each re-render that ran ended ``applied`` (or
+    ``conflict``, with sidecars to resolve), never on a partial result.
+    """
+    versions = dict(recorded)
+    by_template: dict[str, list[dict[str, object]]] = {}
+    for entry in outcomes:
+        by_template.setdefault(str(entry["language"]), []).append(entry)
+    for template, entries in by_template.items():
+        if all(entry["status"] in ("applied", "conflict") for entry in entries):
+            versions[template] = str(entries[0]["current_version"])
+    return versions
+
+
 def _restamp_forge_toml(
     manifest: Path,
     *,
@@ -1178,7 +1415,7 @@ def _restamp_forge_toml(
     provenance: dict[str, dict[str, str]] | None = None,
     merge_blocks: dict[str, dict[str, str]] | None = None,
     template_versions: dict[str, str] | None = None,
-    frontend: ForgeFrontendData | None = None,
+    frontends: tuple[ForgeFrontendData, ...] = (),
 ) -> None:
     """Write forge.toml with the current version + options + provenance + merge blocks.
 
@@ -1194,13 +1431,13 @@ def _restamp_forge_toml(
     stamps every entry as "user" (legacy callers; the in-tree updater
     populates this explicitly post-WS2b).
 
-    ``frontend`` (Initiative #3, v4) carries the project's frontend
-    framework + app_dir forward across re-stamps. Built-in frontends
-    (Vue / Svelte / Flutter) also get their template_dir added to the
-    ``[forge.templates]`` map so the next read-time inference fallback
-    has a v4-compatible source even if the explicit table is dropped
-    by an unrelated write path. ``None`` and the empty-framework
-    record both omit the ``[forge.frontend]`` table.
+    ``frontends`` (Initiative #3, v4; a list from v5) carries every
+    recorded frontend's framework + app_dir forward across re-stamps,
+    the primary first. Each frontend framework (Vue / Svelte / Flutter or a
+    plugin) also gets its template_dir added to the ``[forge.templates]``
+    map so the next read-time inference fallback has a source even if the
+    explicit table is dropped by an unrelated write path. Empty omits
+    ``[forge.frontend]``.
     """
     templates: dict[str, str] = {}
     for lang in sorted({bc.language for bc in backends}, key=lambda L: L.value):
@@ -1215,12 +1452,14 @@ def _restamp_forge_toml(
     # round-tripping would create a circular import); the mapping
     # below mirrors that table for the built-in frameworks and the
     # ``FRONTEND_SPECS`` registry for plugins.
-    if frontend is not None and frontend.framework:
-        builtin_dirs = {
-            FrontendFramework.VUE: "apps/vue-frontend-template",
-            FrontendFramework.SVELTE: "apps/svelte-frontend-template",
-            FrontendFramework.FLUTTER: "apps/flutter-frontend-template",
-        }
+    builtin_dirs = {
+        FrontendFramework.VUE: "apps/vue-frontend-template",
+        FrontendFramework.SVELTE: "apps/svelte-frontend-template",
+        FrontendFramework.FLUTTER: "apps/flutter-frontend-template",
+    }
+    for frontend in frontends:
+        if not frontend.framework:
+            continue
         try:
             framework_enum = FrontendFramework(frontend.framework)
         except ValueError:
@@ -1247,11 +1486,12 @@ def _restamp_forge_toml(
         provenance=provenance,
         merge_blocks=merge_blocks,
         template_versions=template_versions,
-        frontend=frontend,
+        frontends=frontends,
     )
 
 
 __all__ = [
+    "FrontendTarget",
     "_apply_fragment",
     "_frontend_framework_from_manifest",
     "_infer_backends",
@@ -1260,5 +1500,6 @@ __all__ = [
     "apply_project_features",
     "classify_project_state",
     "frontend_app_dir",
+    "frontend_targets",
     "update_project",
 ]

@@ -24,7 +24,16 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from forge.config._backend import BackendConfig
-from forge.config._frontend import FRONTEND_RESERVED, FrontendConfig, FrontendFramework
+from forge.config._frontend import (
+    FRONTEND_RESERVED,
+    PRIMARY_FRONTEND_NAME,
+    PRIMARY_HOST_LABEL,
+    PRIMARY_LOCAL_HOST,
+    FrontendConfig,
+    FrontendFramework,
+    frontend_host_label,
+    frontend_local_host,
+)
 
 if TYPE_CHECKING:
     from forge.options import Option
@@ -63,7 +72,10 @@ class ProjectConfig:
     project_name: str
     output_dir: str = "."
     backends: list[BackendConfig] = field(default_factory=list)
-    frontend: FrontendConfig | None = None
+    # The project's frontends, in order; the first is the primary (see
+    # ``forge.config._frontend``). ``frontend`` below reads and writes it the way
+    # ``backend`` does for ``backends``.
+    frontends: list[FrontendConfig] = field(default_factory=list)
     include_keycloak: bool = False
     keycloak_port: int = 18080
     # Phase 4 (platform synthesis): optional named platform preset
@@ -114,6 +126,47 @@ class ProjectConfig:
         else:
             self.backends.append(value)
 
+    # Backward compatibility: single frontend access (the primary)
+    @property
+    def frontend(self) -> FrontendConfig | None:
+        """Return the primary (first) frontend, or None. For backward compatibility."""
+        return self.frontends[0] if self.frontends else None
+
+    @frontend.setter
+    def frontend(self, value: FrontendConfig | None) -> None:
+        """Set the primary frontend. For backward compatibility."""
+        if value is None:
+            self.frontends = []
+        elif self.frontends:
+            self.frontends[0] = value
+        else:
+            self.frontends.append(value)
+
+    @property
+    def active_frontends(self) -> list[FrontendConfig]:
+        """The frontends that render an app (``framework != NONE``), in order."""
+        return [fc for fc in self.frontends if fc.framework != FrontendFramework.NONE]
+
+    def is_primary_frontend(self, fc: FrontendConfig) -> bool:
+        """Whether ``fc`` is the first frontend — the one a single-frontend project has.
+
+        Compared by name (validated unique), so a copy of the primary still counts.
+        """
+        return bool(self.frontends) and fc.name == self.frontends[0].name
+
+    def frontend_host(self, fc: FrontendConfig) -> str:
+        """The compose host the app is served on (``app.localhost`` for the primary)."""
+        return frontend_local_host(fc, primary=self.is_primary_frontend(fc))
+
+    @property
+    def frontend_host_labels(self) -> list[str]:
+        """Host labels of the non-primary frontends; the primary's is fixed to ``app``."""
+        return [
+            frontend_host_label(fc, primary=False)
+            for fc in self.active_frontends
+            if not self.is_primary_frontend(fc)
+        ]
+
     @property
     def typed(self) -> TypedConfig:
         """Typed view over ``self.options`` (Theme 5-C3).
@@ -159,7 +212,7 @@ class ProjectConfig:
         carry an api_target at all; returns empty string in that case
         to match pre-typed behaviour.
         """
-        if isinstance(self.typed.frontend, (FrontendGenerate, FrontendExternal)):
+        if isinstance(self.typed.frontend, FrontendGenerate | FrontendExternal):
             return self.typed.frontend.api_target_url
         return ""
 
@@ -187,7 +240,7 @@ class ProjectConfig:
         ``none`` variant returns ``"local"`` to match the pre-typed
         ``options.get(..., "local")`` default.
         """
-        if isinstance(self.typed.frontend, (FrontendGenerate, FrontendExternal)):
+        if isinstance(self.typed.frontend, FrontendGenerate | FrontendExternal):
             return self.typed.frontend.api_target_type
         return "local"
 
@@ -246,14 +299,17 @@ class ProjectConfig:
         validate_slug(self.project_slug)
         for bc in self.backends:
             bc.validate()
-        if self.frontend:
-            self.frontend.validate()
+        for fc in self.frontends:
+            fc.validate()
         self._validate_backend_uniqueness()
+        self._validate_frontend_uniqueness()
         self._validate_features_against_reserved()
+        self._validate_frontend_pages()
         ports = self._validate_ports()
         if self.include_keycloak:
             self._validate_keycloak_ports(ports)
         self._validate_options()
+        self._validate_session_dialogs()
         self._validate_components_shape()
         self._validate_layer_modes()
         self._validate_service_discovery()
@@ -840,9 +896,12 @@ class ProjectConfig:
         # Derived database-name collision (audit #20): db_name is
         # ``name.replace('-', '_')`` in both the topology entry and init-db, so
         # distinct names that normalize to the same db_name (e.g. ``my-svc`` and
-        # ``my_svc``) would silently share one Postgres database.
+        # ``my_svc``) would silently share one Postgres database. A backend
+        # without a database of its own (``http-service``) cannot collide.
+        from forge.config._topology import database_backends  # noqa: PLC0415
+
         db_names: dict[str, str] = {}
-        for bc in self.backends:
+        for bc in database_backends(self.backends):
             db_name = bc.name.replace("-", "_")
             if db_name in db_names:
                 raise ValueError(
@@ -852,15 +911,104 @@ class ProjectConfig:
                 )
             db_names[db_name] = bc.name
 
-    def _validate_features_against_reserved(self) -> None:
-        """Backend feature names must not collide with frontend's reserved page names."""
-        if not (self.frontend and self.frontend.framework != FrontendFramework.NONE):
+    def _validate_frontend_uniqueness(self) -> None:
+        """Frontend names must be unique as names *and* as the hosts and services derived from them."""
+        names = [fc.name for fc in self.frontends]
+        if len(names) != len(set(names)):
+            raise ValueError("Frontend names must be unique.")
+        # A frontend without a framework renders nothing; it only stands for
+        # "no frontend" on its own. Beside other entries it would hold the
+        # primary's place without an app, and the recipe (which records rendered
+        # apps only) would read the next entry back as the primary.
+        if len(self.frontends) > 1 and any(
+            fc.framework == FrontendFramework.NONE for fc in self.frontends
+        ):
+            raise ValueError(
+                "A frontend with framework 'none' can only be the project's only frontend; "
+                "remove it from the list."
+            )
+        backend_names = {bc.name for bc in self.backends}
+        dns_names: dict[str, str] = {}
+        for fc in self.frontends:
+            primary = self.is_primary_frontend(fc)
+            for candidate in {fc.name, fc.dns_name}:
+                if candidate in backend_names:
+                    raise ValueError(
+                        f"Frontend name '{fc.name}' collides with backend '{candidate}': "
+                        "docker-compose services share one namespace. Rename one."
+                    )
+                reserved = candidate in self._RESERVED_SERVICE_NAMES and not (
+                    primary and candidate == PRIMARY_FRONTEND_NAME
+                )
+                if reserved:
+                    raise ValueError(
+                        f"Frontend name '{fc.name}' is reserved — it collides with a fixed "
+                        f"docker-compose infra/service key ({sorted(self._RESERVED_SERVICE_NAMES)}). "
+                        "Choose a different frontend name."
+                    )
+            if not primary and fc.dns_name == PRIMARY_HOST_LABEL:
+                raise ValueError(
+                    f"Frontend name '{fc.name}' is reserved: '{PRIMARY_HOST_LABEL}' is the "
+                    f"primary frontend's host label ({PRIMARY_LOCAL_HOST}). Choose a different name."
+                )
+            # Derived-host collision: a Vue ``staff-ui`` and a Flutter ``staff_ui``
+            # would both serve ``staff-ui.localhost``.
+            if fc.dns_name in dns_names:
+                raise ValueError(
+                    f"Frontends '{dns_names[fc.dns_name]}' and '{fc.name}' derive the same "
+                    f"host name '{fc.dns_name}' (underscores normalize to hyphens); they would "
+                    "serve the same host. Rename one."
+                )
+            dns_names[fc.dns_name] = fc.name
+
+    def _validate_session_dialogs(self) -> None:
+        """An app that asks for forge's session dialog gets it, or is refused (ADR-015).
+
+        The dialog is the session-timeout fragment's, which only the generated auth stack
+        emits; an app that leaves ``auth.session_dialog`` out falls back to the project's.
+        """
+        from forge.capability_resolver import auth_stack_generated  # noqa: PLC0415
+        from forge.frontend_app import BUILTIN, is_app_shell  # noqa: PLC0415
+
+        if auth_stack_generated(self):
             return
-        for bc in self.backends:
-            for f in bc.features:
+        for fc in self.active_frontends:
+            if is_app_shell(fc) and (fc.auth or {}).get("session_dialog") == BUILTIN:
+                raise ValueError(
+                    f"Frontend '{fc.name}' asks for auth.session_dialog 'builtin', the "
+                    "session-timeout dialog of forge's generated auth stack, which this project "
+                    "does not generate (auth.mode generate, with Keycloak for its "
+                    "auth.provider). Set session_dialog to 'project' or leave it out."
+                )
+
+    def _validate_frontend_pages(self) -> None:
+        """An explicit page list names backend features: the template routes each page to its backend."""
+        if not self.backends:
+            # Frontend-only projects (``backend.mode=none``) top ``all_features``
+            # up from the frontend's own list; nothing to check against.
+            return
+        backend_features = {f for bc in self.backends for f in bc.features}
+        for fc in self.active_frontends:
+            unknown = [f for f in fc.features or () if f not in backend_features]
+            if unknown:
+                raise ValueError(
+                    f"Frontend '{fc.name}' lists pages {unknown} that no backend declares as a "
+                    "feature; a page needs the backend's API behind it."
+                )
+
+    def _validate_features_against_reserved(self) -> None:
+        """A backend feature a frontend renders as a page must not take a reserved page name.
+
+        Only the pages a frontend emits can collide with its own folders: a backend
+        feature named ``settings`` is refused for an app that renders a page per backend
+        feature, and accepted for one that lists its pages or renders none (ADR-015).
+        """
+        owners = {f: bc.name for bc in self.backends for f in bc.features}
+        for fc in self.active_frontends:
+            for f in fc.page_features(self.all_features):
                 if f in FRONTEND_RESERVED:
                     raise ValueError(
-                        f"Feature '{f}' on backend '{bc.name}' is reserved "
+                        f"Feature '{f}' on backend '{owners.get(f, '?')}' is reserved "
                         f"in the frontend template."
                     )
 
@@ -877,24 +1025,25 @@ class ProjectConfig:
                     f"and '{ports[bc.server_port]}'."
                 )
             ports[bc.server_port] = bc.name
-        if (
-            self.frontend
-            and self.frontend.framework != FrontendFramework.NONE
-            and self.frontend.framework != FrontendFramework.FLUTTER
-        ):
-            p = self.frontend.server_port
+        for fc in self.active_frontends:
+            if fc.framework == FrontendFramework.FLUTTER:
+                continue
+            p = fc.server_port
             if p in ports:
-                raise ValueError(f"Port {p} is used by both frontend and {ports[p]}.")
-            ports[p] = "frontend"
+                raise ValueError(f"Port {p} is used by both {fc.name} and {ports[p]}.")
+            ports[p] = fc.name
         # Reserve the host ports the compose template publishes for infra
         # services (Traefik dashboard always; Postgres/pgAdmin when Postgres
         # renders; Redis/Gatekeeper/Keycloak under Keycloak). Derived from the
         # template's actual host binds so we neither reject a free port nor
         # admit a real `docker compose up` collision.
-        from forge.config._topology import compute_render_postgres  # noqa: PLC0415
+        from forge.config._topology import (  # noqa: PLC0415
+            compute_render_postgres,
+            database_backends,
+        )
 
         render_postgres = compute_render_postgres(
-            has_backends=bool(self.backends),
+            has_backends=bool(database_backends(self.backends)),
             database_mode=self.database_mode,
             include_keycloak=self.include_keycloak,
         )
@@ -932,8 +1081,8 @@ class ProjectConfig:
                 if f not in seen:
                     seen.add(f)
                     features.append(f)
-        if self.frontend:
-            for f in self.frontend.features:
+        for fc in self.frontends:
+            for f in fc.features or ():
                 if f not in seen:
                     seen.add(f)
                     features.append(f)
@@ -950,5 +1099,5 @@ class ProjectConfig:
 
     @property
     def frontend_slug(self) -> str:
-        """Fixed directory name for the generated frontend application."""
-        return "frontend"
+        """Directory name of the primary frontend (``apps/<slug>``). Backward compat."""
+        return self.frontends[0].name if self.frontends else PRIMARY_FRONTEND_NAME

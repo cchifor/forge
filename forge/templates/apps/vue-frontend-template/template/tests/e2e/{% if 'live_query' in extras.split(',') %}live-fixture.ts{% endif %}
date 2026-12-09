@@ -1,0 +1,35 @@
+// The page of live.spec.ts: one polling query following the topic `orders`, and the
+// application's live stream at /live-fixture/stream, which the spec answers.
+import { QueryClient, QueryObserver } from '@tanstack/vue-query';
+import { createLive, liveQuery, useLiveStatus } from '../../src/shared/live';
+
+const client = new QueryClient();
+let reads = 0;
+const observer = new QueryObserver(
+  client,
+  liveQuery(
+    {
+      queryKey: ['fixture', 'orders'],
+      queryFn: async () => {
+        reads += 1;
+        return (await fetch('/live-fixture/orders')).json();
+      },
+      refetchInterval: 600_000,
+    },
+    { topics: ['orders'] },
+  ),
+);
+observer.subscribe(() => {});
+const status = useLiveStatus();
+const live = createLive({
+  url: '/live-fixture/stream',
+  queryClient: client,
+  scope: () => ['fixture'],
+  headers: () => ({ 'X-Fixture': 'live' }),
+});
+
+(window as unknown as { liveFixture: unknown }).liveFixture = {
+  reads: () => reads,
+  status: () => ({ ...status.value }),
+  stop: () => live.stop(),
+};

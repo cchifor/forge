@@ -108,5 +108,6 @@ access and use an enforced revocation mechanism if immediate bearer invalidation
 is required. Old records without scopes or expiry must be reissued.
 
 Per-key quotas, an automatic rotation service and a management UI are not generated.
-Rate limits currently apply per tenant. See [deployment](../operations/deployment.md)
-and [auth architecture](../auth-architecture.md).
+Rate limits apply per tenant by default; a project can key them otherwise with the
+gatekeeper's rate-limit key port ([ADR-017](../architecture-decisions/ADR-017-a-rate-limit-key-port-for-the-gatekeeper.md)).
+See [deployment](../operations/deployment.md) and [auth architecture](../auth-architecture.md).

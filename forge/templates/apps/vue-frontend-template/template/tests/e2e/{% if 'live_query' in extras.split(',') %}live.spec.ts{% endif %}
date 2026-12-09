@@ -1,0 +1,72 @@
+import { expect, test, type Page, type Route } from '@playwright/test';
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+
+// The live_query extra in a real browser, against an event stream the test serves:
+// fetch streaming, the bounded parser, the response check and the bridge. The page
+// (live.html) is not the application: nothing in the application composes the extra.
+// Only the dev server serves the page; a production build (security.csp's run) carries
+// no code of the extra to test, so there these tests are skipped.
+
+test.beforeEach(async ({ page }) => {
+  const response = await page.request.get('/tests/e2e/live.html');
+  const served = response.ok() && (await response.text()).includes('live-fixture.ts');
+  test.skip(!served, 'the live_query fixture page is served by the dev server only');
+});
+
+test.afterEach(async ({ page }, testInfo) => {
+  const directory = process.env.FORGE_BROWSER_COVERAGE;
+  if (!directory) return;
+  const coverage = await page.evaluate(() => (window as any).__coverage__);
+  expect(coverage, 'Browser instrumentation must produce real coverage').toBeTruthy();
+  await mkdir(directory, { recursive: true });
+  await writeFile(path.join(directory, String(testInfo.parallelIndex) + '-live-' + Date.now() + '.json'), JSON.stringify(coverage));
+});
+
+const HELLO = 'event: hello\ndata: {"v":1,"topics":["orders"],"heartbeat_s":15,"rotate_in_s":240}\n\n';
+const HINT = 'event: hint\ndata: {"topic":"orders"}\n\n';
+
+/** Answer the stream with `first` once, then 503 with a long Retry-After, so nothing reconnects. */
+async function serve(page: Page, first: Parameters<Route['fulfill']>[0]) {
+  const streams: Record<string, string>[] = [];
+  const paths: string[] = [];
+  page.on('request', request => paths.push(new URL(request.url()).pathname));
+  await page.route('**/live-fixture/orders', route => route.fulfill({ json: { orders: [] } }));
+  await page.route('**/live-fixture/stream', route => {
+    streams.push(route.request().headers());
+    return route.fulfill(streams.length === 1 ? first : { status: 503, headers: { 'Retry-After': '600' }, body: '' });
+  });
+  return { streams, paths };
+}
+
+const reads = (page: Page) => page.evaluate(() => (window as any).liveFixture?.reads() as number | undefined);
+const status = (page: Page) =>
+  page.evaluate(() => (window as any).liveFixture?.status() as { state: string; topics: string[] } | undefined);
+
+test('a hint on the stream re-reads a polling query', async ({ page }) => {
+  const { streams } = await serve(page, {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream' },
+    body: ': keepalive\n\n' + HELLO + HINT,
+  });
+  await page.goto('/tests/e2e/live.html');
+  await expect.poll(() => reads(page)).toBe(2);
+  expect(streams[0]!['x-fixture']).toBe('live');
+  expect(streams[0]!['accept']).toBe('text/event-stream');
+});
+
+test('a 401 backs off and calls no session endpoint', async ({ page }) => {
+  const { paths } = await serve(page, { status: 401, body: '' });
+  await page.goto('/tests/e2e/live.html');
+  await expect.poll(async () => (await status(page))?.state).toBe('reconnecting');
+  expect(paths.filter(p => p.startsWith('/auth/'))).toEqual([]);
+  expect(await reads(page)).toBe(1);
+});
+
+test('a page that is not an event stream is never parsed', async ({ page }) => {
+  await serve(page, { status: 200, headers: { 'Content-Type': 'text/html' }, body: HELLO + HINT });
+  await page.goto('/tests/e2e/live.html');
+  await expect.poll(async () => (await status(page))?.state).toBe('reconnecting');
+  expect((await status(page))?.topics).toEqual([]);
+  expect(await reads(page)).toBe(1);
+});
